@@ -1,0 +1,9 @@
+# 빌드 결과
+*.exe
+/gunplaphoto
+/gptool
+# 개발용
+/npmtmp/
+node_modules/
+# 앱이 받아서 쓰는 AI 모델 (저장소에 넣지 않음)
+*.onnx

@@ -1,0 +1,579 @@
+package main
+
+import (
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"os"
+	"path/filepath"
+	"runtime"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+)
+
+var imgExts = map[string]bool{".jpg": true, ".jpeg": true, ".png": true, ".webp": true, ".heic": true, ".heif": true}
+
+func isImage(name string) bool {
+	if strings.HasPrefix(name, ".~gpt_") || strings.HasPrefix(name, "._") {
+		return false
+	}
+	return imgExts[strings.ToLower(filepath.Ext(name))]
+}
+
+func isJPEGName(name string) bool {
+	e := strings.ToLower(filepath.Ext(name))
+	return e == ".jpg" || e == ".jpeg"
+}
+
+func normKey(p string) string {
+	if runtime.GOOS == "windows" {
+		return strings.ToLower(p)
+	}
+	return p
+}
+
+func samePath(a, b string) bool { return normKey(filepath.Clean(a)) == normKey(filepath.Clean(b)) }
+
+func fileExists(p string) bool {
+	fi, err := os.Stat(p)
+	return err == nil && !fi.IsDir()
+}
+
+func dirExists(p string) bool {
+	fi, err := os.Stat(p)
+	return err == nil && fi.IsDir()
+}
+
+func listImages(dir string) []os.DirEntry {
+	ents, err := os.ReadDir(dir)
+	if err != nil {
+		return nil
+	}
+	out := ents[:0]
+	for _, e := range ents {
+		if !e.IsDir() && isImage(e.Name()) {
+			out = append(out, e)
+		}
+	}
+	return out
+}
+
+func countImages(dir string) int { return len(listImages(dir)) }
+
+/* ---------- 시작 정보 / 폴더 탐색 ---------- */
+
+type place struct {
+	Name string `json:"name"`
+	Path string `json:"path"`
+}
+
+func (s *Server) apiInit(w http.ResponseWriter, r *http.Request) {
+	home, _ := os.UserHomeDir()
+	var places []place
+	add := func(name, p string) {
+		if p != "" && dirExists(p) {
+			for _, x := range places {
+				if samePath(x.Path, p) {
+					return
+				}
+			}
+			places = append(places, place{name, p})
+		}
+	}
+	add("바탕화면", filepath.Join(home, "Desktop"))
+	add("바탕화면 (OneDrive)", filepath.Join(home, "OneDrive", "Desktop"))
+	add("바탕화면 (OneDrive)", filepath.Join(home, "OneDrive", "바탕 화면"))
+	add("사진", filepath.Join(home, "Pictures"))
+	add("사진 (OneDrive)", filepath.Join(home, "OneDrive", "Pictures"))
+	add("사진 (OneDrive)", filepath.Join(home, "OneDrive", "사진"))
+	add("다운로드", filepath.Join(home, "Downloads"))
+	add("문서", filepath.Join(home, "Documents"))
+	add("홈 폴더", home)
+	for _, d := range listDrives() {
+		add(d, d)
+	}
+	s.mu.Lock()
+	st := s.settings
+	s.mu.Unlock()
+	var recent []string
+	for _, p := range st.Recent {
+		if dirExists(p) {
+			recent = append(recent, p)
+		}
+	}
+	writeJSON(w, map[string]any{
+		"version": appVersion, "os": runtime.GOOS, "places": places, "recent": recent,
+		"settings": st, "nativePicker": nativePickerAvailable(),
+	})
+}
+
+type dirEntryOut struct {
+	Name   string `json:"name"`
+	Path   string `json:"path"`
+	Images int    `json:"images"`
+	Subs   int    `json:"subs"`
+}
+
+func (s *Server) apiLs(w http.ResponseWriter, r *http.Request) {
+	p := filepath.Clean(r.URL.Query().Get("path"))
+	if p == "" || !filepath.IsAbs(p) {
+		writeErr(w, 400, "경로가 올바르지 않아요")
+		return
+	}
+	ents, err := os.ReadDir(p)
+	if err != nil {
+		writeErr(w, 400, "폴더를 열 수 없어요: "+err.Error())
+		return
+	}
+	var dirs []dirEntryOut
+	images := 0
+	for _, e := range ents {
+		n := e.Name()
+		if e.IsDir() {
+			if strings.HasPrefix(n, ".") || strings.HasPrefix(n, "$") || isHiddenDir(filepath.Join(p, n)) {
+				continue
+			}
+			dirs = append(dirs, dirEntryOut{Name: n, Path: filepath.Join(p, n)})
+		} else if isImage(n) {
+			images++
+		}
+	}
+	if len(dirs) > 400 {
+		dirs = dirs[:400]
+	}
+	var wg sync.WaitGroup
+	sem := make(chan struct{}, 8)
+	for i := range dirs {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			sem <- struct{}{}
+			defer func() { <-sem }()
+			sub, err := os.ReadDir(dirs[i].Path)
+			if err != nil {
+				return
+			}
+			for _, e := range sub {
+				if e.IsDir() {
+					dirs[i].Subs++
+				} else if isImage(e.Name()) {
+					dirs[i].Images++
+				}
+			}
+		}(i)
+	}
+	wg.Wait()
+	parent := filepath.Dir(p)
+	if samePath(parent, p) {
+		parent = ""
+	}
+	writeJSON(w, map[string]any{"path": p, "parent": parent, "dirs": dirs, "images": images})
+}
+
+func (s *Server) apiPickFolder(w http.ResponseWriter, r *http.Request) {
+	var req struct{ Initial string }
+	_ = json.NewDecoder(r.Body).Decode(&req)
+	p, err := pickFolder(req.Initial)
+	if err != nil {
+		writeErr(w, 500, err.Error())
+		return
+	}
+	writeJSON(w, map[string]any{"path": p})
+}
+
+/* ---------- 루트 폴더 스캔 ---------- */
+
+type folderOut struct {
+	Name       string `json:"name"`
+	Path       string `json:"path"`
+	Count      int    `json:"count"`
+	Unselected int    `json:"unselected"`
+	Processed  bool   `json:"processed"`
+	IsRoot     bool   `json:"isRoot"`
+	Draft      bool   `json:"draft"`
+	Edits      int    `json:"edits"`
+}
+
+func (s *Server) isSpecialDir(name string) bool {
+	s.mu.Lock()
+	st := s.settings
+	s.mu.Unlock()
+	return strings.HasPrefix(name, "인스타 업로드") || strings.HasPrefix(name, "_") || strings.HasPrefix(name, ".") || strings.HasPrefix(name, "$") ||
+		strings.EqualFold(name, st.UnselectedDir) || strings.EqualFold(name, st.BackupDir)
+}
+
+func (s *Server) folderInfo(p string, isRoot bool) folderOut {
+	s.mu.Lock()
+	und := s.settings.UnselectedDir
+	_, hasDraft := s.drafts[normKey(p)]
+	s.mu.Unlock()
+	f := folderOut{Name: filepath.Base(p), Path: p, IsRoot: isRoot, Draft: hasDraft}
+	f.Count = countImages(p)
+	f.Unselected = countImages(filepath.Join(p, und))
+	f.Processed = fileExists(filepath.Join(p, logName)) || dirExists(filepath.Join(p, und))
+	f.Edits = s.edits.CountUnder(p)
+	return f
+}
+
+func (s *Server) apiScan(w http.ResponseWriter, r *http.Request) {
+	root := filepath.Clean(r.URL.Query().Get("root"))
+	if !filepath.IsAbs(root) || !dirExists(root) {
+		writeErr(w, 400, "폴더를 찾을 수 없어요")
+		return
+	}
+	s.mu.Lock()
+	s.root = root
+	rec := []string{root}
+	for _, x := range s.settings.Recent {
+		if !samePath(x, root) && len(rec) < 8 {
+			rec = append(rec, x)
+		}
+	}
+	s.settings.Recent = rec
+	s.mu.Unlock()
+	s.saveSettings()
+
+	var out []folderOut
+	if fi := s.folderInfo(root, true); fi.Count+fi.Unselected > 0 {
+		out = append(out, fi)
+	}
+	ents, _ := os.ReadDir(root)
+	var wg sync.WaitGroup
+	var mu sync.Mutex
+	sem := make(chan struct{}, 8)
+	for _, e := range ents {
+		if !e.IsDir() || s.isSpecialDir(e.Name()) {
+			continue
+		}
+		p := filepath.Join(root, e.Name())
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			sem <- struct{}{}
+			defer func() { <-sem }()
+			fi := s.folderInfo(p, false)
+			if fi.Count+fi.Unselected > 0 {
+				mu.Lock()
+				out = append(out, fi)
+				mu.Unlock()
+			}
+		}()
+	}
+	wg.Wait()
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].IsRoot != out[j].IsRoot {
+			return out[i].IsRoot
+		}
+		return out[i].Name < out[j].Name
+	})
+	writeJSON(w, map[string]any{"root": root, "folders": out})
+}
+
+/* ---------- 폴더 안 사진 목록 ---------- */
+
+type itemOut struct {
+	Path   string `json:"path"`
+	Name   string `json:"name"`
+	Size   int64  `json:"size"`
+	Mtime  int64  `json:"mtime"`
+	InSub  bool   `json:"inSub"`
+	Date   string `json:"date"`
+	W      int    `json:"w"`
+	H      int    `json:"h"`
+	Edited int64  `json:"edited"`
+}
+
+func (s *Server) apiFolder(w http.ResponseWriter, r *http.Request) {
+	p := filepath.Clean(r.URL.Query().Get("path"))
+	if !s.inRoot(p) || !dirExists(p) {
+		writeErr(w, 400, "폴더를 열 수 없어요")
+		return
+	}
+	s.mu.Lock()
+	und := s.settings.UnselectedDir
+	draft := append([]string(nil), s.drafts[normKey(p)]...)
+	s.mu.Unlock()
+
+	type src struct {
+		dir   string
+		inSub bool
+	}
+	var items []itemOut
+	for _, sd := range []src{{p, false}, {filepath.Join(p, und), true}} {
+		for _, e := range listImages(sd.dir) {
+			fp := filepath.Join(sd.dir, e.Name())
+			fi, err := e.Info()
+			if err != nil {
+				continue
+			}
+			it := itemOut{Path: fp, Name: e.Name(), Size: fi.Size(), Mtime: fi.ModTime().UnixMilli(), InSub: sd.inSub}
+			items = append(items, it)
+		}
+	}
+	var wg sync.WaitGroup
+	sem := make(chan struct{}, 8)
+	for i := range items {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			sem <- struct{}{}
+			defer func() { <-sem }()
+			if info, err := readImageInfo(items[i].Path); err == nil {
+				items[i].Date, items[i].W, items[i].H = info.Date, info.W, info.H
+			}
+			if e, ok := s.edits.Get(items[i].Path); ok {
+				items[i].Edited = e.Stamp
+				if e.W > 0 {
+					items[i].W, items[i].H = e.W, e.H
+				}
+			}
+		}(i)
+	}
+	wg.Wait()
+	processed := fileExists(filepath.Join(p, logName)) || dirExists(filepath.Join(p, und))
+	writeJSON(w, map[string]any{
+		"path": p, "items": items, "processed": processed, "draft": draft,
+		"hasLog": fileExists(filepath.Join(p, logName)), "unselectedDir": und,
+	})
+}
+
+/* ---------- 파일 / 썸네일 ---------- */
+
+func contentTypeFor(name string) string {
+	switch strings.ToLower(filepath.Ext(name)) {
+	case ".jpg", ".jpeg":
+		return "image/jpeg"
+	case ".png":
+		return "image/png"
+	case ".webp":
+		return "image/webp"
+	case ".heic", ".heif":
+		return "image/heic"
+	}
+	return "application/octet-stream"
+}
+
+func (s *Server) apiFile(w http.ResponseWriter, r *http.Request) {
+	p := filepath.Clean(r.URL.Query().Get("path"))
+	if !s.inRoot(p) {
+		writeErr(w, 403, "접근할 수 없는 경로")
+		return
+	}
+	serve := p
+	ct := contentTypeFor(p)
+	if r.URL.Query().Get("orig") == "" {
+		if e, ok := s.edits.Get(p); ok {
+			serve = e.File
+			ct = "image/jpeg"
+		}
+	}
+	f, err := os.Open(serve)
+	if err != nil {
+		writeErr(w, 404, "파일이 없어요")
+		return
+	}
+	defer f.Close()
+	fi, _ := f.Stat()
+	w.Header().Set("Content-Type", ct)
+	if r.URL.Query().Get("v") != "" {
+		w.Header().Set("Cache-Control", "private, max-age=3600")
+	} else {
+		w.Header().Set("Cache-Control", "no-cache")
+	}
+	http.ServeContent(w, r, "", fi.ModTime(), f)
+}
+
+func (s *Server) apiThumb(w http.ResponseWriter, r *http.Request) {
+	p := filepath.Clean(r.URL.Query().Get("path"))
+	if !s.inRoot(p) {
+		writeErr(w, 403, "접근할 수 없는 경로")
+		return
+	}
+	data, err := s.thumbnail(p)
+	if err != nil {
+		writeErr(w, 415, err.Error())
+		return
+	}
+	w.Header().Set("Content-Type", "image/jpeg")
+	w.Header().Set("Cache-Control", "private, max-age=86400")
+	w.Write(data)
+}
+
+/* ---------- 보정본 임시 보관 ---------- */
+
+func (s *Server) apiEdit(w http.ResponseWriter, r *http.Request) {
+	p := filepath.Clean(r.URL.Query().Get("path"))
+	if !s.inRoot(p) || !fileExists(p) {
+		writeErr(w, 400, "잘못된 경로")
+		return
+	}
+	switch r.Method {
+	case http.MethodPost:
+		data, err := io.ReadAll(io.LimitReader(r.Body, 300<<20))
+		if err != nil || len(data) < 4 || data[0] != 0xFF || data[1] != 0xD8 {
+			writeErr(w, 400, "보정 이미지가 올바르지 않아요")
+			return
+		}
+		e, err := s.edits.Put(p, data)
+		if err != nil {
+			writeErr(w, 500, err.Error())
+			return
+		}
+		writeJSON(w, map[string]any{"ok": true, "stamp": e.Stamp, "w": e.W, "h": e.H})
+	case http.MethodDelete:
+		s.edits.Remove(p)
+		writeJSON(w, map[string]any{"ok": true})
+	default:
+		writeErr(w, 405, "method")
+	}
+}
+
+func (s *Server) apiDraft(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Folder   string   `json:"folder"`
+		Selected []string `json:"selected"`
+		Clear    bool     `json:"clear"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || !s.inRoot(req.Folder) {
+		writeErr(w, 400, "잘못된 요청")
+		return
+	}
+	s.mu.Lock()
+	if req.Clear {
+		delete(s.drafts, normKey(req.Folder))
+	} else {
+		s.drafts[normKey(req.Folder)] = req.Selected
+	}
+	s.mu.Unlock()
+	s.saveDrafts()
+	writeJSON(w, map[string]any{"ok": true})
+}
+
+func cleanDirName(n string) string {
+	n = strings.TrimSpace(n)
+	n = strings.Map(func(r rune) rune {
+		if strings.ContainsRune(`\/:*?"<>|`, r) || r < 32 {
+			return -1
+		}
+		return r
+	}, n)
+	n = strings.Trim(n, ". ")
+	return n
+}
+
+func (s *Server) apiSettings(w http.ResponseWriter, r *http.Request) {
+	var req Settings
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeErr(w, 400, "잘못된 요청")
+		return
+	}
+	u, b := cleanDirName(req.UnselectedDir), cleanDirName(req.BackupDir)
+	if u == "" || b == "" || strings.EqualFold(u, b) {
+		writeErr(w, 400, "폴더 이름을 확인해 주세요")
+		return
+	}
+	s.mu.Lock()
+	s.settings.UnselectedDir, s.settings.BackupDir = u, b
+	st := s.settings
+	s.mu.Unlock()
+	s.saveSettings()
+	writeJSON(w, map[string]any{"ok": true, "settings": st})
+}
+
+/* ---------- 배경 AI 모델 ---------- */
+
+func (s *Server) apiModel(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, s.model.State())
+}
+
+func (s *Server) apiModelDownload(w http.ResponseWriter, r *http.Request) {
+	s.model.Start()
+	writeJSON(w, s.model.State())
+}
+
+func (s *Server) apiModelFile(w http.ResponseWriter, r *http.Request) {
+	p := s.model.Path()
+	f, err := os.Open(p)
+	if err != nil {
+		writeErr(w, 404, "모델이 아직 없어요")
+		return
+	}
+	defer f.Close()
+	fi, _ := f.Stat()
+	w.Header().Set("Content-Type", "application/octet-stream")
+	w.Header().Set("Cache-Control", "no-cache")
+	http.ServeContent(w, r, "", fi.ModTime(), f)
+}
+
+func uniquePath(p string, taken func(string) bool) string {
+	if !taken(p) {
+		return p
+	}
+	ext := filepath.Ext(p)
+	base := strings.TrimSuffix(p, ext)
+	for i := 2; i < 10000; i++ {
+		q := fmt.Sprintf("%s (%d)%s", base, i, ext)
+		if !taken(q) {
+			return q
+		}
+	}
+	return fmt.Sprintf("%s (%d)%s", base, time.Now().UnixNano(), ext)
+}
+
+/* ---------- 인스타용 내보내기 ---------- */
+
+const exportDirName = "인스타 업로드"
+
+// 매번 새 폴더에 저장 (예전 내보내기와 섞이지 않게)
+func (s *Server) apiExportPrepare(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Folder string `json:"folder"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || !s.inRoot(req.Folder) || !dirExists(req.Folder) {
+		writeErr(w, 400, "잘못된 요청")
+		return
+	}
+	p := filepath.Join(req.Folder, exportDirName)
+	for i := 2; dirExists(p) || fileExists(p); i++ {
+		p = filepath.Join(req.Folder, fmt.Sprintf("%s %d", exportDirName, i))
+	}
+	if err := os.MkdirAll(p, 0o755); err != nil {
+		writeErr(w, 500, "폴더를 만들지 못했어요: "+err.Error())
+		return
+	}
+	writeJSON(w, map[string]any{"dir": p})
+}
+
+func (s *Server) apiExport(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	src, dir := filepath.Clean(q.Get("src")), filepath.Clean(q.Get("dir"))
+	name := cleanDirName(q.Get("name"))
+	inExport := strings.HasPrefix(filepath.Base(dir), exportDirName) || strings.HasPrefix(filepath.Base(filepath.Dir(dir)), exportDirName)
+	if !s.inRoot(src) || !s.inRoot(dir) || !inExport || name == "" {
+		writeErr(w, 400, "잘못된 경로")
+		return
+	}
+	data, err := io.ReadAll(io.LimitReader(r.Body, 100<<20))
+	if err != nil || len(data) < 4 || data[0] != 0xFF || data[1] != 0xD8 {
+		writeErr(w, 400, "이미지가 올바르지 않아요")
+		return
+	}
+	if orig, err := os.ReadFile(src); err == nil && len(orig) > 2 && orig[0] == 0xFF && orig[1] == 0xD8 {
+		if sp, err := spliceMeta(data, orig, q.Get("gps") == "0"); err == nil {
+			data = sp
+		}
+	}
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		writeErr(w, 500, err.Error())
+		return
+	}
+	out := filepath.Join(dir, name)
+	if err := os.WriteFile(out, data, 0o644); err != nil {
+		writeErr(w, 500, err.Error())
+		return
+	}
+	writeJSON(w, map[string]any{"ok": true, "path": out})
+}

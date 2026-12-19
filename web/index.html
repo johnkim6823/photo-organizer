@@ -1,0 +1,405 @@
+<!DOCTYPE html>
+<html lang="ko" data-theme="teal">
+<head>
+<meta charset="UTF-8">
+<meta name="token" content="{{TOKEN}}">
+<title>건프라 사진 정리</title>
+<link rel="stylesheet" href="/static/app.css">
+<link rel="icon" href="/static/icon.svg">
+</head>
+<body>
+
+<!-- 시작: 폴더 고르기 -->
+<section id="start" class="screen">
+  <div class="startCard">
+    <h1>📷 건프라 사진 정리 <span class="ver">v{{VERSION}}</span></h1>
+    <p class="lead">사진 폴더를 고르면 폴더별로 <b>게시할 사진에 1, 2, 3 번호</b>를 붙이고, 고르지 않은 사진은 따로 모아 둡니다.<br>먼지 제거·배경(검정/흰색) 보정도 할 수 있어요.</p>
+    <div id="recentBox" class="block" hidden>
+      <div class="blockTitle">최근 연 폴더</div>
+      <div id="recentList" class="chips"></div>
+    </div>
+    <div class="block">
+      <div class="blockTitle">폴더 찾기
+        <button id="btnNative" class="small" hidden>윈도우 폴더 선택 창 열기…</button>
+      </div>
+      <div id="placeList" class="chips"></div>
+      <div class="pathRow"><input id="pathInput" placeholder="폴더 경로를 붙여넣어도 돼요 (예: C:\Users\이름\Desktop\건담 사진)"><button id="btnGoPath">이동</button></div>
+      <div class="browser">
+        <div class="crumbs"><button id="btnUp" class="small" title="위 폴더">⬆ 위로</button><span id="curPath"></span></div>
+        <div id="dirList" class="dirList"></div>
+      </div>
+      <div class="startActions">
+        <span id="curInfo" class="note"></span>
+        <button id="btnOpenHere" class="primary">이 폴더 열기</button>
+      </div>
+    </div>
+  </div>
+</section>
+
+<!-- 작업 화면 -->
+<section id="work" class="screen" hidden>
+  <header>
+    <h1>📷 건프라 사진 정리</h1>
+    <button id="btnHome" class="small" title="처음 화면(폴더 고르기)으로">🏠 처음 화면</button><span id="rootPath" class="note"></span>
+    <span class="spacer"></span>
+    <label class="note" for="themeSel">🎨</label><select id="themeSel" title="색상 테마">
+      <option value="teal">청록</option><option value="purple">보라</option><option value="orange">주황</option>
+      <option value="green">초록</option><option value="gray">회색</option><option value="blue">파랑</option></select>
+    <button id="btnIg">📱 인스타 미리보기</button>
+    <button id="btnExport">📤 인스타용 내보내기</button>
+    <button id="btnSave" class="primary">💾 저장</button>
+    <button id="btnQuit" class="small" title="프로그램 종료">⏻ 종료</button>
+  </header>
+  <div class="body">
+    <aside id="folders">
+      <input id="folderFilter" placeholder="폴더 검색…">
+      <div id="folderList"></div>
+      <div class="legend"><span class="dot draft"></span>저장 안 한 변경 <span class="dot done"></span>정리됨</div>
+    </aside>
+    <main id="pool">
+      <div class="toolbar">
+        <div class="seg" id="viewSeg">
+          <button data-v="all" class="on">전체</button>
+          <button data-v="unsel">고르지 않은 사진</button>
+          <button data-v="sel">고른 사진</button>
+        </div>
+        <label class="note">정렬</label>
+        <select id="poolSort">
+          <option value="name">파일 이름순</option>
+          <option value="date">촬영 시각순</option>
+        </select>
+        <span class="spacer"></span>
+        <span id="poolCount" class="note"></span>
+      </div>
+      <div id="stage" class="stage">
+        <img id="sImg" alt="">
+        <button class="sNav l" id="sPrev" title="이전 (←)">‹</button>
+        <button class="sNav r" id="sNext" title="다음 (→)">›</button>
+        <div id="sBadge" class="vBadge"></div>
+        <div id="sEmpty" class="empty">아래 목록에서 사진을 클릭하세요</div>
+      </div>
+      <div class="sBar">
+        <span id="sName"></span><span id="sPos" class="note"></span>
+        <span class="spacer"></span>
+        <button id="sToggle" class="primary">고르기 (Space)</button>
+        <button id="sEdit">✏️ 보정 (E)</button>
+        <button id="sFull">⛶ 전체 화면 (F)</button>
+      </div>
+      <div id="splitter" class="splitter" title="끌어서 위·아래 크기 조절"><span></span></div>
+      <div id="listArea">
+        <div class="listHead">
+          <span class="note">사진을 <b>클릭</b>하면 위에 크게 보여요. <b>← →</b>로 넘기고 <b>Space</b>(또는 동그라미 클릭)로 고르면 <b>1, 2, 3…</b> 번호가 붙어요. 잘못 골랐으면 <b>Ctrl+Z</b>(되돌리기) / <b>Ctrl+Y</b>(다시 하기).</span>
+          <span class="spacer"></span>
+          <label class="note">한 줄에</label>
+          <select id="gridCols"><option>4</option><option>5</option><option selected>6</option><option>7</option><option>8</option><option>10</option><option>12</option></select>
+          <label class="note">장</label>
+        </div>
+        <div id="poolWrap"><div id="poolGrid"></div></div>
+      </div>
+    </main>
+    <aside id="order">
+      <div class="orderHead">
+        <div><b>게시 순서</b> <span id="selCount" class="badgeCount">0장</span></div>
+        <div class="orderBtns">
+          <button id="btnSelDate" class="small" title="고른 사진을 촬영 시각순으로">촬영순</button>
+          <button id="btnSelRev" class="small" title="순서 뒤집기">뒤집기</button>
+          <button id="btnSelClear" class="small" title="모두 해제">모두 해제</button>
+        </div>
+      </div>
+      <button id="btnSelEdit" class="selEdit" title="고른 사진을 게시 순서대로 보정해요. 보정 화면 양옆 화살표로 이전/다음 사진으로 넘어가요">✏️ 고른 사진 보정하기</button>
+      <div class="note orderHint">끌어서 순서를 바꾸고, ✕로 뺄 수 있어요.</div>
+      <div id="orderWrap"><div id="orderGrid"></div><div id="orderEmpty" class="empty">왼쪽에서 사진을 클릭해<br>게시할 사진을 고르세요</div></div>
+      <div id="orderFoot" class="note"></div>
+    </aside>
+  </div>
+</section>
+
+<!-- 크게 보기 -->
+<div id="viewer" class="overlay dark" hidden>
+  <div class="vTop">
+    <div id="vBadge" class="vBadge"></div>
+    <span id="vPos" class="vPos"></span>
+    <span id="vName"></span>
+    <span class="spacer"></span>
+    <button id="vToggle" class="primary">고르기 (Space)</button>
+    <button id="vEdit">✏️ 보정 (E)</button>
+    <button id="vClose" class="vClose" title="닫기 (Esc)">✕ 닫기</button>
+  </div>
+  <div class="vStage"><button class="vNav l" id="vPrev">‹</button><img id="vImg" alt=""><button class="vNav r" id="vNext">›</button></div>
+</div>
+
+<!-- 인스타 미리보기 -->
+<div id="igModal" class="overlay" hidden>
+  <div class="sheet">
+    <button class="close" data-close="igModal">닫기 ✕</button>
+    <h2>📱 인스타그램 미리보기</h2>
+    <div id="igLayout">
+      <div class="phone">
+        <div class="ig-top"><div class="ig-av"><div></div></div>
+          <div><div class="ig-user">my_gunpla</div><div class="ig-sub" id="igFolderName"></div></div></div>
+        <div class="ig-stage" id="igStage">
+          <div class="ig-track" id="igTrack"></div>
+          <div class="ig-count" id="igCount">1/1</div>
+          <button class="ig-arrow l" id="igPrev">‹</button><button class="ig-arrow r" id="igNext">›</button>
+        </div>
+        <div class="ig-icons"><span>♡</span><span>💬</span><span>➤</span><div class="ig-dots" id="igDots"></div><span>🔖</span></div>
+        <div class="ig-cap"><b>my_gunpla</b> <span id="igCaption"></span></div>
+      </div>
+      <div class="ig-side">
+        <div class="row"><label class="note">화면 비율</label>
+          <select id="igRatio">
+            <option value="auto">첫 장 기준 (인스타 기본)</option>
+            <option value="0.8">4:5 세로</option>
+            <option value="0.75">3:4 세로</option>
+            <option value="1">1:1 정사각</option>
+            <option value="1.91">1.91:1 가로</option>
+          </select></div>
+        <div id="igRatioNote" class="note"></div>
+        <div id="igPostsWrap" style="margin-top:12px">
+          <div class="note" style="margin-bottom:6px"><b>게시물 나누기</b> (한 게시물 최대 20장)</div>
+          <div class="chips" id="igPosts"></div>
+        </div>
+        <h3>슬라이드 바로가기</h3>
+        <div class="thumbstrip" id="igStrip"></div>
+        <h3>프로필 그리드 (3:4로 잘림)</h3>
+        <div class="ig-grid" id="igGrid"></div>
+        <p class="note">← → 키 또는 마우스로 밀어서 넘길 수 있어요.</p>
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- 인스타용 내보내기 -->
+<div id="exportModal" class="overlay" hidden>
+  <div class="sheet" style="width:min(1200px,96vw)">
+    <button class="close" data-close="exportModal">닫기 ✕</button>
+    <h2>📤 인스타용 내보내기 — <span id="exFolder"></span></h2>
+    <div class="row exOpts">
+      <label>비율 <select id="exRatio">
+        <option value="0.8">4:5 세로 (1080×1350)</option>
+        <option value="1">1:1 정사각 (1080×1080)</option>
+        <option value="0.75">3:4 세로 (1080×1440)</option>
+        <option value="1.91">1.91:1 가로 (1080×566)</option></select></label>
+      <label>여백 색 <select id="exBg"><option value="#ffffff">흰색</option><option value="#000000">검정</option></select></label>
+      <label class="chk"><input type="checkbox" id="exNoGps" checked> 위치 정보(GPS) 빼기</label>
+      <span class="spacer"></span>
+      <button id="exAllFill" class="small">모두 꽉 채우기</button>
+      <button id="exAllFit" class="small">모두 전체 보이기</button>
+    </div>
+    <div class="note">사진 안을 <b>끌면 위치</b>, <b>마우스 휠로 확대·축소</b>해요. <b>전체 보이기</b>는 자르지 않고 여백을 넣어요. 고른 순서대로 <b>"인스타 업로드"</b> 폴더에 복사본이 만들어지고 원본은 그대로예요.</div>
+    <div id="exGrid" class="exGrid"></div>
+    <div id="exProgress" class="progress" hidden><div></div></div>
+    <div id="exMsg"></div>
+    <div class="row" style="margin-top:10px"><button class="primary" id="btnDoExport">내보내기</button><button id="btnExOpen" hidden>📂 탐색기에서 열기</button></div>
+  </div>
+</div>
+
+<!-- 저장 -->
+<div id="saveModal" class="overlay" hidden>
+  <div class="sheet" style="width:820px">
+    <button class="close" data-close="saveModal">닫기 ✕</button>
+    <h2>💾 저장 — <span id="saveFolderName"></span></h2>
+    <div id="saveSummary" class="summary"></div>
+    <div class="row names">
+      <label>고르지 않은 사진을 옮길 폴더 <input id="unselDirName"></label>
+      <label>보정 전 원본 보관 폴더 <input id="backupDirName"></label>
+    </div>
+    <details id="planDetails"><summary>바뀌는 파일 목록 보기</summary>
+      <div class="planBox"><table id="planTable"></table></div></details>
+    <div id="saveProgress" class="progress" hidden><div></div></div>
+    <div id="saveMsg"></div>
+    <div class="row" style="margin-top:12px">
+      <button class="primary" id="btnDoSave">저장 실행</button>
+      <button id="btnExplorer" hidden>📂 탐색기에서 열기</button>
+      <button id="btnRestore" hidden>↶ 마지막 저장 되돌리기</button>
+    </div>
+    <div id="afterSave" class="afterSave" hidden>
+      <div class="note">저장이 끝났어요. 다음에 할 일을 골라 주세요.</div>
+      <button class="primary" id="btnNextFolder">다음 폴더 정리하기 →</button>
+      <button id="btnStay">이 폴더 계속 보기</button>
+      <button id="btnGoHome">🏠 처음 화면으로</button>
+      <button id="btnQuit2">⏻ 프로그램 끄기</button>
+    </div>
+  </div>
+</div>
+
+<!-- 보정 편집기 -->
+<div id="editor" class="overlay editor" hidden>
+  <div class="edTop">
+    <b id="edName"></b>
+    <span id="edNavPos" class="edNavPos" hidden></span>
+    <span id="edState" class="note"></span>
+    <span class="spacer"></span>
+    <button id="edSplit" title="왼쪽에 보정 전, 오른쪽에 보정 중인 사진 (V 키)">◫ 나란히 보기</button>
+    <button id="edCompare" title="누르고 있는 동안 원본 (\ 키)">👁 원본 비교</button>
+    <button id="edUndo" title="Ctrl+Z">↶</button>
+    <button id="edRedo" title="Ctrl+Y">↷</button>
+    <button id="edFromOrig" hidden title="이전 보정을 버리고 원본에서 다시">원본에서 다시</button>
+    <button id="edCancel">✕ 취소</button>
+    <button id="edApply" class="primary">적용</button>
+  </div>
+  <div class="edBody">
+    <div class="edPanel">
+      <div class="edGroup">
+        <div class="edTitle">도구</div>
+        <div class="mainTools" id="mainTools">
+          <button data-top="dust"><span class="ic">✨</span><span class="lb">먼지 자동 브러시</span><kbd>D</kbd></button>
+          <button data-top="heal"><span class="ic">🩹</span><span class="lb">먼지 제거</span><kbd>H</kbd></button>
+          <button data-top="stain"><span class="ic">💧</span><span class="lb">얼룩 지우기</span><kbd>S</kbd></button>
+          <button data-top="pan"><span class="ic">✋</span><span class="lb">이동</span><kbd>Space</kbd></button>
+          <button data-top="crop"><span class="ic">⛶</span><span class="lb">자르기·회전</span><kbd>C</kbd></button>
+          <button data-top="bg"><span class="ic">🖼</span><span class="lb">배경 바꾸기</span><kbd>G</kbd></button>
+        </div>
+      </div>
+
+      <div class="optPanel" data-opt="dust" hidden>
+        <div class="optTitle">✨ 먼지 자동 브러시 설정</div>
+        <div class="optBody">
+          <div class="note">먼지가 많은 곳을 <b>브러시로 문지르면</b> 그 안에서 주변보다 튀는 자잘한 점만 골라 지워요.</div>
+          <div class="sliders">
+            <label><span class="lt">브러시 크기 <b class="val" id="dustBrushVal"></b></span><input type="range" id="dustBrush" min="1" max="100"></label>
+            <label><span class="lt">먼지 크기 (이보다 작은 점만) <b class="val" id="dustSizeVal"></b></span><input type="range" id="dustSize" min="2" max="20"></label>
+            <label><span class="lt">민감도 <b class="val" id="dustSensVal"></b></span><input type="range" id="dustSens" min="1" max="100"></label>
+            <label class="chk"><input type="checkbox" id="dustTexture"> 질감 살리기 (가죽·천 무늬 유지)</label>
+          </div>
+          <button id="btnDustAll" class="full">🔍 사진 전체에서 먼지 찾기</button>
+          <div class="note">AI로 배경을 선택해 두었다면 '전체'는 배경 부분에만 적용돼요. 덜 잡히면 민감도를 올리고, 무늬까지 지워지면 내리세요.</div>
+        </div>
+      </div>
+
+      <div class="optPanel" data-opt="heal" hidden>
+        <div class="optTitle">🩹 먼지 제거 설정</div>
+        <div class="optBody">
+          <div class="note">먼지 위를 <b>클릭</b>하면 <b>마우스 원 크기 그대로</b> 그 자리를 지워요. 근처의 비슷한 곳을 가져와 주변 색에 맞춰요. 크기는 아래 슬라이더, <kbd>[</kbd> <kbd>]</kbd> 키, 또는 <b>Shift를 누른 채 끌어서</b> 바꿔요.</div>
+          <div class="sliders">
+            <label><span class="lt">원 크기 <b class="val" id="healSizeVal"></b></span><input type="range" id="healSize" min="1" max="100"></label>
+          </div>
+          <div class="note">가져올 곳은 <b>초점(선명도)이 비슷한 곳</b>에서 골라요. 더 선명한 곳에서 가져오면 흐림을 맞춰서 붙여요.</div>
+          <div class="note">지운 뒤 나오는 <b>노란 점선 원</b>은 가져온 곳이에요. 결과가 어색하면 그 <b>가운데 손잡이(✚)</b>를 끌어 다른 곳에서 가져오세요.</div>
+          <button id="btnHealUndo" class="full">방금 지운 것 취소 (Delete)</button>
+        </div>
+      </div>
+
+      <div class="optPanel" data-opt="stain" hidden>
+        <div class="optTitle">💧 얼룩 지우기 설정</div>
+        <div class="optBody">
+          <div class="note">바닥의 <b>물 얼룩·번진 자국</b>을 지워요. 바닥 질감은 그 자리 것을 그대로 두고, 얼룩 밝기만 주변에 맞춰요.</div>
+          <button id="btnStainAuto" class="full">🤖 AI로 얼룩 자동 찾기</button>
+          <div class="sliders">
+            <label><span class="lt">자동 찾기 민감도 <b class="val" id="stainSensVal"></b></span><input type="range" id="stainSens" min="1" max="100"></label>
+            <label class="chk"><input type="checkbox" id="stainFloor"> 바닥에서만 찾기 (박스 그림·건프라 몸 제외)</label>
+          </div>
+          <div class="note">AI가 건프라를 찾아 빼고, 사진 아래쪽 <b>바닥</b>에서 얼룩을 찾아요. 건프라에 붙은 그림자는 건드리지 않아요. 결과는 <b>기존 | 수정본</b>으로 보여 주니, 남기고 싶은 곳은 <b>네모로 드래그</b>하세요.</div>
+          <div class="optSep"></div>
+          <div class="note"><b>직접 칠하기:</b> 사진 위 얼룩을 브러시로 칠하면 그 안만 지워요. 얼룩 둘레의 깨끗한 바닥까지 조금 넉넉히 칠하면 더 잘 지워져요.</div>
+          <div class="sliders">
+            <label><span class="lt">브러시 크기 <b class="val" id="stainBrushVal"></b></span><input type="range" id="stainBrush" min="1" max="100"></label>
+            <label><span class="lt">얼룩 크기 (이 정도까지 펴요) <b class="val" id="stainScaleVal"></b></span><input type="range" id="stainScale" min="1" max="100"></label>
+            <label><span class="lt">세기 <b class="val" id="stainStrVal"></b></span><input type="range" id="stainStr" min="10" max="100"></label>
+          </div>
+          <div class="lt" style="margin-top:6px">지울 얼룩</div>
+          <div class="seg full" id="stainMode"><button data-v="dark">어두운 얼룩</button><button data-v="both">둘 다</button><button data-v="light">밝은 얼룩</button></div>
+          <label class="chk"><input type="checkbox" id="stainTex"> 질감 세기를 주변 초점에 맞추기 (추천)</label>
+          <div class="note">얼룩 크기·세기·지울 얼룩·질감 설정은 자동 찾기에도 똑같이 쓰여요. 건프라·박스처럼 확 다른 곳은 건너뛰지만, 넓고 옅은 그림자는 같이 옅어질 수 있어요.</div>
+        </div>
+      </div>
+
+      <div class="optPanel" data-opt="pan" hidden>
+        <div class="optTitle">✋ 이동 설정</div>
+        <div class="optBody">
+          <div class="note">사진을 <b>끌어서 움직이고</b>, <b>마우스 휠</b>로 확대·축소해요. 다른 도구를 쓰는 중에도 <kbd>Space</kbd>를 누른 채 끌면 이동돼요.</div>
+          <div class="row"><button id="panFit" class="small">화면 맞춤 (F)</button><button id="pan100" class="small">100% (1)</button><button id="pan200" class="small">200%</button></div>
+        </div>
+      </div>
+
+      <div class="optPanel" data-opt="crop" hidden>
+        <div class="optTitle">⛶ 자르기·회전 설정</div>
+        <div class="optBody">
+          <div class="row"><button id="rotL" class="small">⟲ 왼쪽 90°</button><button id="rotR" class="small">⟳ 오른쪽 90°</button></div>
+          <div class="sliders">
+            <label><span class="lt">수평 맞추기 <b class="val" id="straightVal">0.0°</b></span><input type="range" id="straight" min="-15" max="15" step="0.1" value="0"></label>
+            <label><span class="lt">비율</span><select id="cropRatio">
+              <option value="free">자유롭게</option><option value="orig">원본 비율</option>
+              <option value="0.8">4:5 (인스타 세로)</option><option value="1">1:1</option><option value="0.75">3:4</option>
+              <option value="1.7778">16:9</option><option value="0.5625">9:16</option></select></label>
+          </div>
+          <div class="row"><button id="cropReset" class="small">초기화</button><button id="cropApply" class="primary small">자르기 적용 (Enter)</button></div>
+          <div class="note">모서리를 끌면 크기, 안쪽을 끌면 위치가 바뀌어요. 수평은 기울어진 선이 격자와 나란해지게 맞추세요.</div>
+        </div>
+      </div>
+
+      <div class="optPanel" data-opt="bg" hidden>
+        <div class="optTitle">🖼 배경 바꾸기 설정</div>
+        <div class="optBody">
+          <div class="optLabel"><span class="stepN">1</span>바꿀 배경색</div>
+          <div class="seg full" id="bgSeg">
+            <button data-bg="none" class="on">그대로</button>
+            <button data-bg="black">⬛ 검정</button>
+            <button data-bg="white">⬜ 흰색</button>
+          </div>
+          <div class="optLabel"><span class="stepN">2</span>피사체(건프라) 찾기</div>
+          <button id="btnAiAll" class="full aiBtn">✨ AI로 피사체 찾기 (사진 전체)</button>
+          <div class="optLabel"><span class="stepN">3</span>다듬기 도구</div>
+          <div class="subTools" id="subTools">
+            <button data-tool="rect"><span>⬚</span>범위 AI<kbd>R</kbd></button>
+            <button data-tool="keep"><span>🖌</span>남기기<kbd>B</kbd></button>
+            <button data-tool="erase"><span>🧽</span>지우기<kbd>E</kbd></button>
+            <button data-tool="lassoErase"><span>✂️</span>올가미 지우기<kbd>L</kbd></button>
+            <button data-tool="lassoKeep"><span>➰</span>올가미 남기기<kbd>K</kbd></button>
+          </div>
+          <div class="subOpt" id="subHelp"></div>
+          <div class="sliders" id="bgBrushOpts" hidden>
+            <label><span class="lt">브러시 크기 <b class="val" id="bgBrushVal"></b></span><input type="range" id="bgBrush" min="1" max="100"></label>
+            <label><span class="lt">브러시 경계 (부드럽게 ↔ 선명하게) <b class="val" id="bgHardVal"></b></span><input type="range" id="bgHard" min="0" max="95"></label>
+            <label class="chk"><input type="checkbox" id="bgSmart"> 비슷한 색만 칠하기</label>
+          </div>
+          <div class="optLabel"><span class="stepN">4</span>경계 다듬기</div>
+          <div class="sliders">
+            <label><span class="lt">경계 부드럽기</span><input type="range" id="edgeSoft" min="0" max="100" value="65"></label>
+            <label><span class="lt">경계 줄이기 ↔ 늘리기</span><input type="range" id="edgeShift" min="-10" max="10" value="0"></label>
+            <label class="chk"><input type="checkbox" id="showMask"> 지워질 부분 빨갛게 보기</label>
+          </div>
+          <button id="btnMaskClear" class="small">배경 선택 초기화</button>
+        </div>
+      </div>
+    </div>
+    <div class="edStage" id="edStage">
+      <canvas id="edCanvas"></canvas>
+      <div class="edZoom"><button id="edFit" class="small">화면 맞춤</button><button id="ed100" class="small">100%</button><span id="edZoomPct"></span></div>
+      <button id="edPrev" class="edNav prev" title="이전 사진 (PageUp) — 보정한 내용은 적용하고 넘어가요"><span class="ar">‹</span><span class="tx">이전 사진</span></button>
+      <button id="edNext" class="edNav next" title="다음 사진 (PageDown) — 보정한 내용은 적용하고 넘어가요"><span class="ar">›</span><span class="tx">다음 사진</span></button>
+      <div id="dustReview" class="reviewBar" hidden>
+        <div class="rvInfo">🔍 <span id="rvNoun">먼지</span> <b id="rvCount">0</b>곳을 지웠어요<span id="rvKept" class="rvKeptTxt"></span>. <span class="rvRed">빨간 원</span> = 지운 곳, <span class="rvGreen">초록 점선</span> = 그대로 둘 곳.<br>
+          남기고 싶은 곳은 <b>네모로 드래그</b>(또는 원 클릭)하면 원래대로 돌아가요. <b>Shift+드래그</b>는 다시 지우기, 이동은 <b>오른쪽 버튼 드래그</b>·<b>휠</b>.</div>
+        <div class="rvRow">
+          <div class="rvNav">
+            <button id="rvPrev" title="← 키">◀ 이전 곳</button><span id="rvPos" class="rvPos">전체</span><button id="rvNext" title="→ 키">다음 곳 ▶</button>
+            <button id="rvAll" title="F 키">전체 보기</button>
+            <label class="rvChk"><input type="checkbox" id="rvMarks" checked> 빨간 원 표시</label>
+          </div>
+          <div class="rvAct">
+            <button id="rvRevert" class="danger" title="Esc 또는 Ctrl+Z">↶ 되돌리기</button>
+            <button id="rvAccept" class="primary" title="Enter">✔ 반영하기</button>
+          </div>
+        </div>
+      </div>
+      <div id="edBusy" class="busy" hidden><div class="spin"></div><div id="edBusyMsg">처리 중…</div><div class="progress" id="edBusyProg" hidden><div></div></div></div>
+    </div>
+  </div>
+</div>
+
+<!-- 공통 확인창 -->
+<div id="dialog" class="overlay" hidden>
+  <div class="sheet small">
+    <h2 id="dlgTitle"></h2>
+    <div id="dlgBody"></div>
+    <div class="row right" id="dlgBtns"></div>
+  </div>
+</div>
+
+<div id="toast"></div>
+<div id="gone" class="overlay" hidden><div class="sheet small"><h2>프로그램이 종료됐어요</h2><p>이 창을 닫고 exe를 다시 실행해 주세요.</p></div></div>
+
+<script type="module" src="/static/app.js"></script>
+</body>
+</html>
