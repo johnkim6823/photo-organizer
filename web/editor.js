@@ -1,5 +1,6 @@
 import { refineMask, estimateForeground, alphaLUT, composeInto, stampBrush, removeDust, changedSpots, setSpot, releaseCaches } from './imgproc.js';
 import { stainCore, dilate, boxCut } from './stain.js';
+import { spotFeatures, dustCandidates, harvest, diffMask, train, predict, upsampleProb, P_DROP, P_KEEP, LEARN_MIN } from './learn.js';
 import { runIsnet, runLamaMany, lamaBatch, warmup, aiDevice } from './ai.js';
 import { planWindows, prepWindow, compositeWindow } from './lama.js';
 import { findQuad, findQuadEdges, edgePrep, scoreQuad, quadOk, outSize, warp, rectToQuad } from './persp.js';
@@ -12,11 +13,12 @@ const BG_TOOLS = ['rect', 'keep', 'erase', 'lassoErase', 'lassoKeep'];
 const topOf = t => BG_TOOLS.includes(t) ? 'bg' : t;
 const CFG_KEY = 'gpt.toolcfg.v1';
 const CFG = (() => {
-  const d = { dust: { size: 55, dust: 6, sens: 55, tex: true, ai: true }, auto: { dust: true, stain: true, ai: true, noBox: true }, ai: { size: 18, instant: true }, stain: { scale: 35, mode: 'both', sens: 50 }, keep: { size: 35, hard: 50, smart: false }, erase: { size: 35, hard: 50, smart: false }, lastBgSub: 'rect', lastTool: 'dust', split: false, v23: false, v26: false };
+  const d = { dust: { size: 55, dust: 6, sens: 55, tex: true, ai: true }, auto: { dust: true, stain: true, ai: true, noBox: true, learn: true }, ai: { size: 18, instant: true }, stain: { scale: 35, mode: 'both', sens: 50 }, keep: { size: 35, hard: 50, smart: false }, erase: { size: 35, hard: 50, smart: false }, lastBgSub: 'rect', lastTool: 'dust', split: false, v23: false, v26: false };
   try { const v = JSON.parse(localStorage.getItem(CFG_KEY) || 'null'); if (v) for (const k of Object.keys(d)) d[k] = typeof d[k] === 'object' ? { ...d[k], ...(v[k] || {}) } : (v[k] ?? d[k]); } catch { }
   // v2.3: 먼지 제거(H)·얼룩 브러시가 빠지고 '자동 찾아 지우기'로 합쳐짐. 얼룩은 바닥만이 아니라 건프라 빼고 전체에서
   if (!d.v23) { d.v23 = true; if (['heal', 'stain'].includes(d.lastTool)) d.lastTool = d.lastTool === 'heal' ? 'ai' : 'auto'; }
   if (!d.v26) { d.v26 = true; d.auto.noBox = true; }
+  if (d.auto.learn === undefined) d.auto.learn = true;
   return d;
 })();
 const saveCfg = () => { try { localStorage.setItem(CFG_KEY, JSON.stringify(CFG)); } catch { } };
@@ -50,7 +52,9 @@ function close(result) {
 
 async function start(opts, url, fromOrig) {
   Object.assign(ui, opts);
-  setTimeout(() => { if (E && ui.api) warmup({ ...ui, busy }); }, 1500);   // AI를 뒤에서 미리 준비 (GPU·모델 있을 때만)
+  setTimeout(() => { if (E && ui.api) warmup({ ...ui, busy }); }, 1500);
+  learnLoad();   // 배운 기록 불러오기 (자동 찾기에서 씀)
+  try { if (localStorage.getItem('gpt.test')) window.__gpt = { get E() { return E; }, get LEARN() { return LEARN; } }; } catch { /* 시험용 */ }   // AI를 뒤에서 미리 준비 (GPU·모델 있을 때만)
   $('#editor').hidden = false;
   $('#edName').textContent = opts.item.name;
   const nv = opts.nav;
@@ -498,6 +502,7 @@ async function runAiErase(sel, rect) {
   pushUndo({ kind: 'pix', r: rr, data: before });
   updateBase(rr); if (E.mask) { invalidateFG(rr); scheduleFG(); }
   composeRect(rr.x, rr.y, rr.x + rr.w, rr.y + rr.h); requestDraw();
+  learnMiss(before, rr, sel);
   const big = plan.wins.some(w => !w.native);
   ui.toast(big ? 'AI로 지웠어요. 넓게 칠한 곳은 조금 흐릴 수 있어요 — 작게 나눠 칠하면 더 선명해요 (되돌리기 Ctrl+Z)' : 'AI로 지웠어요. 어색하면 Ctrl+Z 후 조금 더 넉넉히 칠해 보세요', 3000);
   return true;
@@ -567,6 +572,102 @@ function cutAtBoxEdge(floor, qw, qh, f, subj, info) {
   for (let y = 0; y < qh; y++) for (let x = 0; x < qw; x++) if (y < c.lineY(x) + 2) floor[y * qw + x] = 0;
   return true;
 }
+/* ---------- 내 보정으로 배우기 ---------- */
+const LEARN = { samples: null, info: null, loading: null };
+function learnOn() { return CFG.auto.learn && !!LEARN.info?.active; }
+async function learnLoad() {
+  if (LEARN.samples) return;
+  LEARN.loading ||= (async () => {
+    try { const r = await ui.api('learn'); LEARN.samples = r.samples || []; LEARN.past = r.past || []; LEARN.info = train(LEARN.samples); }
+    catch { LEARN.samples = []; LEARN.past = []; LEARN.info = train([]); }
+    learnUI();
+  })();
+  return LEARN.loading;
+}
+async function learnAdd(add, past) {
+  await learnLoad();
+  LEARN.samples.push(...add); if (past) LEARN.past.push(...past);
+  LEARN.info = train(LEARN.samples);
+  learnUI();
+  try { await ui.api('learn', { body: { add, past: past || [], model: LEARN.info.model ? { ...LEARN.info.model, bacc: LEARN.info.bacc } : null } }); }
+  catch (e) { ui.toast('학습 기록을 저장하지 못했어요: ' + e.message, 4000); }
+}
+// AI 지우개로 직접 지운 곳 안의 작은 먼지 = 자동 찾기가 놓친 먼지 (넓게 지운 곳은 먼지가 아니라 물건일 수 있어서 뺌)
+function learnMiss(before, rr, sel) {
+  if (E.review || rr.w * rr.h > E.W * E.H * 0.04) return;
+  try {
+    const sm = new Uint8Array(rr.w * rr.h); let on = 0;
+    for (let y = 0; y < rr.h; y++) for (let x = 0; x < rr.w; x++) if (sel[(y + rr.y) * E.W + x + rr.x]) { sm[y * rr.w + x] = 1; on++; }
+    if (!on || on > E.W * E.H * 0.01) return;
+    let subj = null;
+    if (E.subj) { subj = new Uint8Array(rr.w * rr.h); for (let y = 0; y < rr.h; y++) subj.set(E.subj.subarray((y + rr.y) * E.W + rr.x, (y + rr.y) * E.W + rr.x + rr.w), y * rr.w); }
+    const rect = { x: 0, y: 0, w: rr.w, h: rr.h };
+    const c = dustCandidates(before, rr.w, rr.h, sm, rect, CFG.dust.dust, 95, CFG.dust.tex);
+    if (!c.length || c.length > 30) return;
+    learnAdd(c.map(sp => ({ f: spotFeatures(before, rr.w, rr.h, sp, rect, { subj, ox: rr.x, oy: rr.y, fullW: E.W, fullH: E.H, kind: 'dust' }), y: 1, src: 'miss' })));
+  } catch (e) { console.warn('learnMiss', e); }
+}
+function learnUI() {
+  const el = $('#learnInfo'); if (!el || !LEARN.info) return;
+  const i = LEARN.info, srcN = k => LEARN.samples.filter(s => s.src === k).length;
+  const need = [];
+  if (i.n < LEARN_MIN.total) need.push(`찾은 곳 ${LEARN_MIN.total - i.n}곳 더`);
+  if (i.neg < LEARN_MIN.each) need.push(`살린 곳 ${LEARN_MIN.each - i.neg}곳 더`);
+  if (i.pos < LEARN_MIN.each) need.push(`지운 곳 ${LEARN_MIN.each - i.pos}곳 더`);
+  el.innerHTML = `배운 곳 <b>${i.n.toLocaleString()}</b> (지운 곳 ${i.pos.toLocaleString()} · 살린 곳 ${i.neg.toLocaleString()}` +
+    `${srcN('miss') ? ` · 직접 지운 먼지 ${srcN('miss')}` : ''}${srcN('past') ? ` · 예전 보정에서 ${srcN('past').toLocaleString()}` : ''})<br>` +
+    (need.length ? `아직 배우는 중 — ${need.join(', ')} 필요` : i.active ? `✅ 사용 중 · 처음 보는 곳 맞힌 비율 ${Math.round(i.bacc * 100)}%` : `맞힌 비율이 ${Math.round(i.bacc * 100)}%라 아직 안 써요 (${Math.round(LEARN_MIN.bacc * 100)}% 넘으면 사용)`);
+}
+// 예전에 보정해 저장한 사진(원본 폴더의 원본 ↔ 보정본)으로 배우기
+async function learnPast() {
+  if (!E || isBusy() || E.review) return;
+  await learnLoad();
+  let pairs;
+  try { pairs = (await ui.api('learn/pairs')).pairs; } catch (e) { return ui.toast(e.message, 4000); }
+  const done = new Set(LEARN.past), todo = pairs.filter(p => !done.has(p.edited));
+  if (!todo.length) return ui.toast(pairs.length ? '예전에 보정한 사진은 이미 다 배웠어요' : '이 폴더 아래에서 예전에 보정해 저장한 사진(원본 폴더의 원본)을 못 찾았어요', 4000);
+  const ok = await ui.confirmDlg('예전 보정으로 배우기', `보정해서 저장한 사진 <b>${todo.length}장</b>의 원본과 보정본을 비교해, 어디를 지웠는지 배워요.<br>사진마다 AI로 건프라를 찾고 먼지 후보를 다시 찾아서 시간이 걸려요 (중간에 멈출 수 있어요).<br>자르기·회전·배경 바꾸기로 많이 바뀐 사진은 건너뛰어요.`, [['취소', false], ['배우기', true, 'primary']]);
+  if (!ok) return;
+  E.aiStop = false;
+  const stop = $('#edBusyStop'); stop.hidden = false; stop.onclick = () => { E.aiStop = true; stop.hidden = true; };
+  const load = async p => {
+    const blob = await (await fetch(`/api/file?path=${encodeURIComponent(p)}&orig=1&t=${ui.TOKEN}`)).blob();
+    const bmp = await createImageBitmap(blob, { imageOrientation: 'from-image' });
+    const c = document.createElement('canvas'); c.width = bmp.width; c.height = bmp.height;
+    const x = c.getContext('2d', { willReadFrequently: true }); x.drawImage(bmp, 0, 0); bmp.close();
+    return { c, W: c.width, H: c.height, d: x.getImageData(0, 0, c.width, c.height).data };
+  };
+  let learned = 0, skipped = 0, k = 0;
+  const add = [], past = [];
+  try {
+    for (const p of todo) {
+      if (E.aiStop) break;
+      busy(`📚 예전 보정으로 배우는 중… ${++k}/${todo.length}`); await new Promise(r => setTimeout(r, 20));
+      try {
+        const a = await load(p.orig), b = await load(p.edited);
+        past.push(p.edited);
+        const dm = a.W === b.W && a.H === b.H ? diffMask(a.d, b.d, a.W, a.H) : null;
+        if (!dm) { skipped++; continue; }
+        let subj = null;
+        try { subj = upsampleProb(await runIsnet(a.c, { x: 0, y: 0, w: a.W, h: a.H }, { ...ui, busy: () => { } }), a.W, a.H); } catch { subj = null; }
+        add.push(...harvest(a.d, a.W, a.H, dm.mask, { dust: CFG.dust.dust, sens: CFG.dust.sens, tex: CFG.dust.tex, subj }));
+        learned++;
+      } catch (e) { skipped++; console.warn('learnPast', p, e); }
+    }
+  } finally { stop.hidden = true; unbusy(); }
+  if (add.length || past.length) await learnAdd(add, past);
+  ui.toast(`예전 보정 사진 ${learned}장에서 ${add.length.toLocaleString()}곳을 배웠어요${skipped ? ` (많이 바뀌었거나 못 읽은 ${skipped}장은 건너뜀)` : ''}`, 5000);
+}
+async function learnReset() {
+  const ok = await ui.confirmDlg('학습 기록 지우기', '지금까지 배운 기록을 모두 지우고 처음부터 다시 배워요.', [['취소', false], ['지우기', true, 'primary']]);
+  if (!ok) return;
+  try { await ui.api('learn', { body: { reset: true } }); LEARN.samples = []; LEARN.past = []; LEARN.info = train([]); learnUI(); ui.toast('학습 기록을 지웠어요', 2000); }
+  catch (e) { ui.toast(e.message, 4000); }
+}
+$('#learnPast').onclick = () => learnPast();
+$('#learnReset').onclick = () => learnReset();
+$('#autoLearn').onchange = e => { CFG.auto.learn = e.target.checked; saveCfg(); };
+
 /* ---------- 🔍 자동 찾아 지우기: 먼지·얼룩을 찾고, 찾은 곳을 AI 지우개로 채움 ---------- */
 // 예전 방식으로 고친 곳(before와 달라진 픽셀)을 AI로 다시 채움. 멈추면 남은 곳은 예전 방식 그대로 둠
 async function aiRefill(before, rr, label) {
@@ -622,7 +723,7 @@ async function autoAll() {
   const all = getRegion(E.buf, 4, full);
   let nd = 0, ns = 0;
   try {
-    if (CFG.auto.dust) nd = removeDust(E.buf, E.W, E.H, area?.sel || null, full, CFG.dust.dust, CFG.dust.sens, CFG.dust.tex);
+    if (CFG.auto.dust) nd = removeDust(E.buf, E.W, E.H, area?.sel || null, full, CFG.dust.dust, learnOn() ? Math.min(100, CFG.dust.sens + 10) : CFG.dust.sens, CFG.dust.tex);
     area = null;
     var afterDust = CFG.auto.stain ? E.buf.slice() : null;   // 얼룩이 바꾼 곳을 따로 알아 두려고 (원 색 구분)
     if (CFG.auto.stain) {
@@ -636,9 +737,25 @@ async function autoAll() {
     for (let q = 0, i = 0; q < stainSel.length; q++, i += 4) if (b[i] !== afterDust[i] || b[i + 1] !== afterDust[i + 1] || b[i + 2] !== afterDust[i + 2]) stainSel[q] = 1;
   }
   afterDust = null;
+  // 학습: 찾은 곳(후보)마다 특징을 재 두고, 모델이 있으면 살릴 것 같은 곳은 빼거나 검토에서 미리 '그대로 둠'
+  let cands = [], dropped = 0;
+  if (nd || ns) {
+    busy('찾은 곳 살펴보는 중…'); await new Promise(r => setTimeout(r, 20));
+    cands = changedSpots(E.buf, E.W, all, full);
+    const m = learnOn() ? LEARN.info.model : null;
+    for (const sp of cands) {
+      let k = 0; if (stainSel) for (let t = 0; t < sp.px.length; t++) k += stainSel[sp.px[t]];
+      sp.kind = stainSel && k > sp.px.length * 0.4 ? 'stain' : 'dust';
+      sp.f = spotFeatures(all, E.W, E.H, sp, full, { subj, kind: sp.kind });
+      sp.p = m ? predict(m, sp.f) : 1;
+      if (sp.p < P_DROP) { setSpot(E.buf, E.W, all, full, sp, true); dropped++; }
+      sp.px = null; sp.after = null;   // 위치(상자)와 특징만 남김
+    }
+    if (dropped && dropped === cands.length) { nd = 0; ns = 0; }
+  }
   if (!nd && !ns) {
     setRegion(E.buf, 4, full, all); unbusy(); beforeCv.width = 1;
-    ui.toast('눈에 띄는 먼지·얼룩을 못 찾았어요. 민감도를 올리거나 🪄 AI 지우개(A)로 직접 칠해 보세요', 4500); return;
+    ui.toast(dropped ? `찾은 ${dropped}곳이 모두 그동안 살려 두던 것과 비슷해서 그대로 뒀어요` : '눈에 띄는 먼지·얼룩을 못 찾았어요. 민감도를 올리거나 🪄 AI 지우개(A)로 직접 칠해 보세요', 4500); return;
   }
   let how = '', aiN = 0;
   T.t2 = performance.now();
@@ -663,6 +780,17 @@ async function autoAll() {
   }
   const band = Math.max(40, E.H / 12);
   spots.sort((a, b) => Math.floor(a.y / band) - Math.floor(b.y / band) || a.x - b.x);
+  // 후보를 최종 덩어리에 연결 (검토 결과를 학습 자료로) + 살릴 것 같은 덩어리는 미리 '그대로 둠'
+  let preKept = 0;
+  const live = cands.filter(c => c.p >= P_DROP);
+  for (const c of live) {
+    const cx = c.bx + c.bw / 2, cy = c.by + c.bh / 2;
+    const sp = spots.find(s => cx >= s.bx && cx < s.bx + s.bw && cy >= s.by && cy < s.by + s.bh);
+    if (sp) (sp.cands ||= []).push(c);
+  }
+  for (const sp of spots) if (sp.cands && sp.cands.every(c => c.p < P_KEEP)) { setSpot(E.buf, E.W, all, full, sp, true); sp.keep = true; sp.pre = true; preKept++; }
+  if (preKept) { updateBase(full); if (E.mask) { invalidateFG(full); scheduleFG(); } composeAll(); }
+  if (dropped || preKept) how += ` · 학습: ${dropped ? `${dropped}곳은 빼고` : ''}${dropped && preKept ? ', ' : ''}${preKept ? `${preKept}곳은 '그대로 둠'으로 표시(초록 점선, 누르면 지움)` : ''}`;
   startReview({ rr: full, before: all, beforeCv, spots, n: spots.length, noun: nd && ns ? '먼지·얼룩' : nd ? '먼지' : '얼룩', how, timing: E.lastTiming });
 }
 
@@ -746,7 +874,11 @@ function rvAccept() {
   const n = R.spots.filter(sp => !sp.keep).length, kept = R.spots.length - n;
   if (!n) return rvRevert();
   pushUndo({ kind: 'pix', r: R.rr, data: R.before });
+  const add = [];
+  // 미리 '그대로 둠'으로 표시한 곳을 손대지 않았으면 배우지 않음 (모델이 스스로를 정답으로 삼지 않게)
+  for (const sp of R.spots) if (!(sp.pre && sp.keep)) for (const c of sp.cands || []) add.push({ f: c.f, y: sp.keep ? 0 : 1, src: 'review' });
   endReview();
+  if (add.length) learnAdd(add);
   ui.toast(`${R.noun} ${n.toLocaleString()}곳을 지웠어요${kept ? ` (${kept.toLocaleString()}곳은 그대로 둠)` : ''}. 마음이 바뀌면 Ctrl+Z`, 3000);
 }
 function rvRevert() {
@@ -1164,6 +1296,7 @@ function syncOpts() {
   $('#dustTexture').checked = CFG.dust.tex;
   $('#stainScale').value = CFG.stain.scale; $('#stainScaleVal').textContent = `지름 ${stainS(CFG.stain.scale) * 2}px`;
   $('#autoNoBox').checked = CFG.auto.noBox;
+  $('#autoLearn').checked = CFG.auto.learn;
   $('#dustAi').checked = CFG.dust.ai;
   $('#autoDust').checked = CFG.auto.dust; $('#autoStain').checked = CFG.auto.stain; $('#autoAi').checked = CFG.auto.ai;
   $('#autoDustSize').value = CFG.dust.dust; $('#autoDustSizeVal').textContent = `지름 ${CFG.dust.dust * 2}px 이하`;

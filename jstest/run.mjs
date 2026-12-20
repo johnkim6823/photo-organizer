@@ -2,6 +2,7 @@
 import { stainCore } from '../web/stain.js';
 import { setSpot, changedSpots, minmax, minmaxNaive, boxFilter } from '../web/imgproc.js';
 import { planWindows, prepWindow, compositeWindow, N as LN } from '../web/lama.js';
+import { train, predict, spotFeatures, harvest, diffMask, NF } from '../web/learn.js';
 import { rectToQuad, warp, findQuad, outSize, quadOk, findQuadEdges, edgePrep, scoreQuad } from '../web/persp.js';
 let fail = 0;
 const ok = (name, cond, info = '') => { console.log((cond ? 'PASS ' : 'FAIL ') + name + (info ? ' — ' + info : '')); if (!cond) fail++; };
@@ -155,6 +156,42 @@ function stats(buf, clean, wgt) {
   ok('펴기: 테두리 직선으로 박스 네 모서리 찾기', e < 20, r ? `최대 ${e.toFixed(1)}px, 점수 ${r.score.toFixed(2)}` : '못 찾음');
   const P = edgePrep(im, W4, H4), bad = [{ x: 400, y: 400 }, { x: 1500, y: 380 }, { x: 1600, y: 1200 }, { x: 300, y: 1100 }];
   ok('펴기: 엉뚱한 네 점은 점수가 낮음', scoreQuad(P, bad) < scoreQuad(P, Q) * 0.6, `${scoreQuad(P, bad).toFixed(2)} vs ${scoreQuad(P, Q).toFixed(2)}`);
+}
+
+{ // 내 보정으로 배우기: 특징 · 학습 · 원본/보정본 비교
+  // 회색 바닥에 점 40개: 어두운 점(먼지) 20개, 밝은 주황 점(그림 무늬, 늘 살림) 20개
+  const w = 600, h = 400, img = new Uint8ClampedArray(w * h * 4);
+  for (let i = 0; i < w * h; i++) { const v = 120 + ((rnd() * 8) | 0); img[i * 4] = img[i * 4 + 1] = img[i * 4 + 2] = v; img[i * 4 + 3] = 255; }
+  const dots = [];
+  for (let k = 0; k < 40; k++) {
+    const cx = 30 + (k % 10) * 55, cy = 40 + Math.floor(k / 10) * 90, dust = k % 2 === 0;
+    dots.push({ cx, cy, dust });
+    for (let y = -3; y <= 3; y++) for (let x = -3; x <= 3; x++) if (x * x + y * y <= 9) {
+      const i = ((cy + y) * w + cx + x) * 4;
+      if (dust) { img[i] = img[i + 1] = img[i + 2] = 40; } else { img[i] = 250; img[i + 1] = 150; img[i + 2] = 40; }
+    }
+  }
+  // 내가 지운 곳 = 먼지 점만
+  const er = new Uint8Array(w * h);
+  for (const d of dots) if (d.dust) for (let y = -5; y <= 5; y++) for (let x = -5; x <= 5; x++) er[(d.cy + y) * w + d.cx + x] = 1;
+  const S = harvest(img, w, h, er, { dust: 6, sens: 55, tex: true, subj: null });
+  const pos = S.filter(s => s.y).length, neg = S.length - pos;
+  ok('예전 보정 비교: 지운 먼지는 1, 살린 무늬는 0으로 모음', pos >= 18 && neg >= 15 && S.every(s => s.f.length === NF), `지운 ${pos} 살린 ${neg}`);
+  const dark = S.find(s => s.y === 1), orange = S.find(s => s.y === 0);
+  ok('특징: 먼지는 주변보다 어둡고, 무늬는 색이 진함', dark && orange && dark.f[2] < 0 && orange.f[7] > dark.f[7], `밝기차 ${dark?.f[2]} 색 ${orange?.f[7]} vs ${dark?.f[7]}`);
+  const many = [];
+  for (let r = 0; r < 3; r++) many.push(...S.map(s => ({ ...s, f: s.f.map(v => v + (rnd() - 0.5) * 0.02) })));
+  const info = train(many);
+  ok('학습: 먼지/무늬를 나눠 맞히면 사용', info.active && info.bacc > 0.9, `맞힌 비율 ${info.bacc}`);
+  ok('학습한 모델: 새 먼지 확률 높고 새 무늬 낮음', predict(info.model, dark.f) > 0.7 && predict(info.model, orange.f) < 0.3);
+  const noise = many.map(s => ({ ...s, y: rnd() < 0.5 ? 1 : 0 }));
+  ok('학습: 마구잡이 정답이면 안 씀', !train(noise).active, `맞힌 비율 ${train(noise).bacc}`);
+  ok('학습: 자료가 적으면 안 씀', !train(many.slice(0, 20)).active);
+  const b2 = img.slice(); for (let i = 0; i < b2.length; i += 4) b2[i] = b2[i] > 128 ? 0 : 255;
+  ok('원본/보정본 비교: 많이 바뀐 사진(회전·배경 등)은 건너뜀', diffMask(img, b2, w, h) === null);
+  const b3 = img.slice(); for (let y = 100; y < 106; y++) for (let x = 100; x < 106; x++) b3[(y * w + x) * 4] = 0;
+  const dm = diffMask(img, b3, w, h);
+  ok('원본/보정본 비교: 지운 곳을 찾음', dm && dm.mask[103 * w + 103] === 1 && dm.mask[300 * w + 300] === 0);
 }
 console.log(fail ? `\n실패 ${fail}개` : '\n모두 통과');
 process.exit(fail ? 1 : 0);

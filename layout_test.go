@@ -607,3 +607,31 @@ func TestLocateDropped(t *testing.T) {
 		t.Errorf("fallback start %v", ir["start"])
 	}
 }
+
+// 학습 기록 저장과 예전 보정 사진 쌍 찾기
+func TestLearnStoreAndPairs(t *testing.T) {
+	s, root := newTestServer(t)
+	s.dataDir = t.TempDir()
+	f := filepath.Join(root, "05 자쿠")
+	for _, d := range []string{"선택된 사진", "원본", "미선택 사진"} {
+		os.MkdirAll(filepath.Join(f, d), 0o755)
+	}
+	for _, n := range []string{"선택된 사진/001_IMG_1.JPG", "선택된 사진/002_IMG_2.JPG", "원본/IMG_1.JPG", "미선택 사진/IMG_3.JPG"} {
+		os.WriteFile(filepath.Join(f, n), []byte("x"), 0o644)
+	}
+	s.root = root
+	r := callAPI(t, s.apiLearnPairs, "GET", "/api/learn/pairs", nil)
+	ps := r["pairs"].([]any)
+	if len(ps) != 1 || ps[0].(map[string]any)["orig"] != filepath.Join(f, "원본", "IMG_1.JPG") || ps[0].(map[string]any)["edited"] != filepath.Join(f, "선택된 사진", "001_IMG_1.JPG") {
+		t.Fatalf("pairs %v", ps)
+	}
+	callAPI(t, s.apiLearn, "POST", "/api/learn", map[string]any{"add": []any{map[string]any{"f": []float64{1, 2}, "y": 1, "src": "review"}, map[string]any{"f": []float64{3}, "y": 5}}, "past": []string{"a"}, "model": map[string]any{"w": []float64{1}}})
+	g := callAPI(t, s.apiLearn, "GET", "/api/learn", nil)
+	if len(g["samples"].([]any)) != 1 || len(g["past"].([]any)) != 1 || g["model"] == nil {
+		t.Fatalf("store %v", g)
+	}
+	callAPI(t, s.apiLearn, "POST", "/api/learn", map[string]any{"reset": true})
+	if g = callAPI(t, s.apiLearn, "GET", "/api/learn", nil); len(g["samples"].([]any)) != 0 {
+		t.Fatalf("reset %v", g)
+	}
+}

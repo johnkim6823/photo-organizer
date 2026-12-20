@@ -315,6 +315,11 @@
           </div>
           <label class="chk"><input type="checkbox" id="autoNoBox"> 박스 그림·배경 그림은 빼고 찾기 (건프라·바닥만, 추천)</label>
           <label class="chk"><input type="checkbox" id="autoAi"> 찾은 곳을 AI로 채우기 (추천 — 끄면 예전 방식)</label>
+          <div class="optSep"></div>
+          <label class="chk"><input type="checkbox" id="autoLearn"> 🧠 내 보정으로 배운 결과 쓰기</label>
+          <div id="learnInfo" class="learnInfo">불러오는 중…</div>
+          <ul class="tips"><li>검토에서 <b>살린 곳</b>·<b>지운 곳</b>, AI 지우개로 <b>직접 지운 먼지</b>를 배워서, 살릴 것 같은 곳은 빼거나 미리 '그대로 둠'으로 표시해요</li><li>지우는 AI는 그대로고 <b>어디를 지울지</b>만 배워요 · 기록은 이 PC에만 저장</li></ul>
+          <div class="row"><button id="learnPast" class="small">📚 예전 보정으로 배우기</button><button id="learnReset" class="small">기록 지우기</button></div>
           <ul class="tips"><li>원 색: <b class="cRed">빨강</b> = 먼지, <b class="cBlue">파랑</b> = 얼룩·자국</li><li>크기·민감도를 움직이면 사진 가운데에 <b>크기 원</b>이 보여요</li><li>오래 걸리면 <b>멈추기</b> → 남은 곳은 예전 방식</li></ul>
         </div>
       </div>
@@ -428,6 +433,7 @@
         <li><b>박스 그림 빼고 찾기</b>(기본): 건프라와 바닥·매트에서만 찾음 → 그림이 안 망가지고 더 빠름</li>
         <li><b>얼룩</b>: 건프라 위는 안 찾음 (바닥 자국용)</li>
         <li>검토 화면 위 <b>⏱</b> = 단계별 걸린 시간</li>
+        <li><b>🧠 내 보정으로 배우기</b>: 살린 곳·지운 곳을 배워 다음엔 살릴 곳을 빼거나 미리 '그대로 둠'(초록 점선)으로 표시 · 📚 예전 보정으로 한 번에 배우기</li>
         <li>검토: <b>네모 드래그</b> = 원래대로, <b>Shift+드래그</b> = 다시 지우기, 원 클릭 = 하나씩</li>
         <li><b>Enter</b> 반영 · <b>Esc</b> 되돌리기 · ← → 다음 곳</li>
         <li>오래 걸리면 <b>멈추기</b> → 남은 곳은 예전 방식으로 고친 채로</li></ul></section>

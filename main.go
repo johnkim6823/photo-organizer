@@ -27,7 +27,7 @@ var webRoot embed.FS
 
 const (
 	appID      = "gunpla-photo-tool"
-	appVersion = "2.8.0"
+	appVersion = "2.9.0"
 	prefPort   = 38517
 )
 
@@ -261,6 +261,8 @@ func (s *Server) routes() http.Handler {
 		"restore":        s.apiRestore,
 		"legacy":         s.apiLegacy,
 		"locate":         s.apiLocate,
+		"learn":          s.apiLearn,
+		"learn/pairs":    s.apiLearnPairs,
 		"startdir":       s.apiStartDir,
 		"convert":        s.apiConvert,
 		"convert/undo":   s.apiConvertUndo,
