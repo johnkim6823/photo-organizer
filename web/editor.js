@@ -183,7 +183,8 @@ function drawMain(dpr, v, ox) {
   if (cropMode) { vctx.save(); vctx.translate(E.W / 2, E.H / 2); vctx.rotate(geomAngle()); vctx.translate(-E.W / 2, -E.H / 2); }
   vctx.fillStyle = '#fff'; vctx.fillRect(0, 0, E.W, E.H);
   vctx.shadowBlur = 0; vctx.shadowColor = 'transparent';
-  vctx.drawImage(E.compare ? cmpCanvas() : E.out, 0, 0);
+  if (cropMode && E.geom.vert && vertPreview()) vctx.drawImage(E.geom.vpv, 0, 0, E.W, E.H);
+  else vctx.drawImage(E.compare ? cmpCanvas() : E.out, 0, 0);
   if (cropMode) vctx.restore();
   const lw = 1 / v.s;
   if (cropMode) { drawCropOverlay(lw); zoomText(Math.round(v.s * 100) + '%'); return; }
@@ -764,6 +765,31 @@ $('#rvAll').onclick = () => { if (!E?.review) return; E.review.idx = -1; rvUpdat
 $('#rvMarks').onchange = e => { if (E?.review) { E.review.marks = e.target.checked; requestDraw(); } };
 
 /* ---------- 자르기·회전 ---------- */
+/* 수직 맞추기: 위(+)나 아래(−)로 모인 세로선을 나란하게 — 좁은 쪽 모서리를 바깥으로 펴는 원근 보정
+   q = 사진 위에서 결과의 네 모서리(왼위·오위·오아래·왼아래)가 오는 자리 */
+function vertQuad(W, H, v) {
+  const d = Math.abs(v) / 100 * W / 2;
+  return v > 0 ? [{ x: d, y: 0 }, { x: W - d, y: 0 }, { x: W, y: H }, { x: 0, y: H }]
+    : [{ x: 0, y: 0 }, { x: W, y: 0 }, { x: W - d, y: H }, { x: d, y: H }];
+}
+// 미리 보기: 줄인 사진을 펴서 캔버스로 (슬라이더 움직일 때마다, 한 프레임에 한 번)
+function vertPreview() {
+  const g = E.geom;
+  if (g.vpv && g.vpvAt === g.vert) return true;
+  if (!E.pvSmall) {
+    const k = Math.min(1, 1400 / Math.max(E.W, E.H)), w = Math.max(8, Math.round(E.W * k)), h = Math.max(8, Math.round(E.H * k));
+    const c = document.createElement('canvas'); c.width = w; c.height = h;
+    const x = c.getContext('2d', { willReadFrequently: true }); x.imageSmoothingQuality = 'high'; x.drawImage(E.out, 0, 0, w, h);
+    E.pvSmall = { w, h, d: x.getImageData(0, 0, w, h).data };
+  }
+  const { w, h, d } = E.pvSmall, out = warp(d, w, h, 4, vertQuad(w, h, g.vert), w, h);
+  if (!out) return false;
+  if (!g.vpv) { g.vpv = document.createElement('canvas'); g.vpv.width = w; g.vpv.height = h; }
+  g.vpv.getContext('2d').putImageData(new ImageData(out, w, h), 0, 0);
+  g.vpvAt = g.vert;
+  return true;
+}
+function vertText(v) { return v ? `${v > 0 ? '+' : '−'}${Math.abs(v).toFixed(1)} (${v > 0 ? '위' : '아래'}를 넓힘)` : '0'; }
 function geomAngle() { return (E.geom.rot * 90 + E.geom.straight) * Math.PI / 180; }
 function rotatedBox() {
   const a = geomAngle(), c = Math.abs(Math.cos(a)), s = Math.abs(Math.sin(a));
@@ -794,10 +820,10 @@ function fitRatio(box) {
 function geomChanged() {
   const g = E.geom; if (!g) return false;
   const r = g.rect;
-  return (g.rot % 360) !== 0 || Math.abs(g.straight) > 0.01 || r.x > 0.5 || r.y > 0.5 || Math.abs(r.w - E.W) > 1 || Math.abs(r.h - E.H) > 1;
+  return (g.rot % 360) !== 0 || Math.abs(g.straight) > 0.01 || Math.abs(g.vert || 0) > 0.01 || r.x > 0.5 || r.y > 0.5 || Math.abs(r.w - E.W) > 1 || Math.abs(r.h - E.H) > 1;
 }
 function resetGeom() {
-  E.geom = { rot: 0, straight: 0, ratio: E.geom?.ratio || 'free' };
+  E.geom = { rot: 0, straight: 0, vert: 0, ratio: E.geom?.ratio || 'free' };
   E.geom.rect = fitRatio(inscribed());
 }
 function drawCropOverlay(lw) {
@@ -808,7 +834,7 @@ function drawCropOverlay(lw) {
   vctx.lineWidth = 1 * lw; vctx.strokeStyle = 'rgba(255,255,255,.6)';
   vctx.beginPath();
   for (let k = 1; k < 3; k++) { vctx.moveTo(r.x + r.w * k / 3, r.y); vctx.lineTo(r.x + r.w * k / 3, r.y + r.h); vctx.moveTo(r.x, r.y + r.h * k / 3); vctx.lineTo(r.x + r.w, r.y + r.h * k / 3); }
-  if (E.op?.kind === 'crop' || Math.abs(E.geom.straight) > 0) { for (let k = 1; k < 12; k++) { vctx.moveTo(r.x + r.w * k / 12, r.y); vctx.lineTo(r.x + r.w * k / 12, r.y + r.h); vctx.moveTo(r.x, r.y + r.h * k / 12); vctx.lineTo(r.x + r.w, r.y + r.h * k / 12); } }
+  if (E.op?.kind === 'crop' || Math.abs(E.geom.straight) > 0 || E.geom.vert) { for (let k = 1; k < 12; k++) { vctx.moveTo(r.x + r.w * k / 12, r.y); vctx.lineTo(r.x + r.w * k / 12, r.y + r.h); vctx.moveTo(r.x, r.y + r.h * k / 12); vctx.lineTo(r.x + r.w, r.y + r.h * k / 12); } }
   vctx.stroke();
   vctx.lineWidth = 2 * lw; vctx.strokeStyle = '#fff'; vctx.strokeRect(r.x, r.y, r.w, r.h);
   const L = 22 * lw; vctx.lineWidth = 5 * lw;
@@ -850,7 +876,7 @@ function setImage(st) {
   E.W = st.W; E.H = st.H; E.buf = st.buf; E.src = st.src; E.mask = st.mask;
   E.base.width = E.W; E.base.height = E.H; E.bctx.putImageData(new ImageData(E.buf, E.W, E.H), 0, 0);
   E.out.width = E.W; E.out.height = E.H;
-  E.cmp = null; E.fg = null; E.geom = null; E.subj = null;
+  E.cmp = null; E.fg = null; E.geom = null; E.subj = null; E.pvSmall = null;
   if (E.mask) computeFG();
   composeAll();
   if (E.tool === 'crop') { resetGeom(); }
@@ -859,8 +885,13 @@ function setImage(st) {
 function applyGeom() {
   const g = E.geom; if (!g) return;
   const r = { x: Math.round(g.rect.x), y: Math.round(g.rect.y), w: Math.round(g.rect.w), h: Math.round(g.rect.h) };
-  const ang = geomAngle();
-  if (!ang && r.x <= 0 && r.y <= 0 && r.w >= E.W && r.h >= E.H) { ui.toast('바뀐 게 없어요'); return; }
+  const ang = geomAngle(), vq = g.vert ? vertQuad(E.W, E.H, g.vert) : null;
+  if (!ang && !vq && r.x <= 0 && r.y <= 0 && r.w >= E.W && r.h >= E.H) { ui.toast('바뀐 게 없어요'); return; }
+  // 수직 맞추기는 돌리고 자르기 전에 먼저 (원본 크기 그대로 폄)
+  const toCanvas = d => { const c = document.createElement('canvas'); c.width = E.W; c.height = E.H; c.getContext('2d').putImageData(new ImageData(d, E.W, E.H), 0, 0); return c; };
+  const baseC = vq ? toCanvas(warp(E.buf, E.W, E.H, 4, vq, E.W, E.H)) : E.base;
+  const srcC = vq ? toCanvas(warp(E.src, E.W, E.H, 4, vq, E.W, E.H)) : cmpCanvas();
+  const maskV = vq && E.mask ? warp(E.mask, E.W, E.H, 1, vq, E.W, E.H) : E.mask;
   const xform = (srcCanvas, bg) => {
     const c = document.createElement('canvas'); c.width = r.w; c.height = r.h;
     const x = c.getContext('2d', { willReadFrequently: true });
@@ -870,13 +901,13 @@ function applyGeom() {
     x.drawImage(srcCanvas, 0, 0);
     return x.getImageData(0, 0, r.w, r.h).data;
   };
-  const buf = xform(E.base, '#fff');
-  const src = xform(cmpCanvas(), '#fff');
+  const buf = xform(baseC, '#fff');
+  const src = xform(srcC, '#fff');
   let mask = null;
-  if (E.mask) {
+  if (maskV) {
     const mc = document.createElement('canvas'); mc.width = E.W; mc.height = E.H;
     const id = new ImageData(E.W, E.H);
-    for (let i = 0, k = 0; i < E.mask.length; i++, k += 4) { id.data[k] = id.data[k + 1] = id.data[k + 2] = E.mask[i]; id.data[k + 3] = 255; }
+    for (let i = 0, k = 0; i < maskV.length; i++, k += 4) { id.data[k] = id.data[k + 1] = id.data[k + 2] = maskV[i]; id.data[k + 3] = 255; }
     mc.getContext('2d').putImageData(id, 0, 0);
     const d = xform(mc, '#000');
     mask = new Uint8Array(r.w * r.h);
@@ -890,6 +921,7 @@ function applyGeom() {
 $('#rotL').onclick = () => { if (!E?.geom) return; E.geom.rot = (E.geom.rot + 3) % 4; E.geom.rect = fitRatio(inscribed()); requestDraw(); };
 $('#rotR').onclick = () => { if (!E?.geom) return; E.geom.rot = (E.geom.rot + 1) % 4; E.geom.rect = fitRatio(inscribed()); requestDraw(); };
 $('#straight').oninput = e => { if (!E?.geom) return; E.geom.straight = +e.target.value; $('#straightVal').textContent = E.geom.straight.toFixed(1) + '°'; E.geom.rect = fitRatio(inscribed()); requestDraw(); };
+$('#vert').oninput = e => { if (!E?.geom) return; E.geom.vert = +e.target.value; $('#vertVal').textContent = vertText(E.geom.vert); requestDraw(); };
 $('#cropRatio').onchange = e => { if (!E?.geom) return; E.geom.ratio = e.target.value; E.geom.rect = fitRatio(E.geom.ratio === 'free' ? inscribed() : E.geom.rect.w > 0 ? inscribed() : inscribed()); requestDraw(); };
 $('#cropReset').onclick = () => { if (!E) return; resetGeom(); setTool('crop'); requestDraw(); };
 $('#cropApply').onclick = () => E && applyGeom();
@@ -1117,7 +1149,7 @@ function setTool(t) {
   document.querySelectorAll('#subTools button').forEach(b => b.classList.toggle('on', b.dataset.tool === t));
   $('#subHelp').innerHTML = SUB_HELP[t] || '';
   $('#bgBrushOpts').hidden = !(t === 'keep' || t === 'erase');
-  if (t === 'crop') { if (!E.geom) resetGeom(); $('#straight').value = E.geom.straight; $('#straightVal').textContent = E.geom.straight.toFixed(1) + '°'; $('#cropRatio').value = E.geom.ratio; }
+  if (t === 'crop') { E.pvSmall = null; if (E.geom) E.geom.vpvAt = null; if (!E.geom) resetGeom(); $('#straight').value = E.geom.straight; $('#straightVal').textContent = E.geom.straight.toFixed(1) + '°'; $('#vert').value = E.geom.vert || 0; $('#vertVal').textContent = vertText(E.geom.vert || 0); $('#cropRatio').value = E.geom.ratio; }
   syncOpts();
   cv.style.cursor = cursorFor();
   requestDraw();

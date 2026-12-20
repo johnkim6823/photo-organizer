@@ -333,13 +333,14 @@
           <div class="row"><button id="rotL" class="small">⟲ 왼쪽 90°</button><button id="rotR" class="small">⟳ 오른쪽 90°</button></div>
           <div class="sliders">
             <label><span class="lt">수평 맞추기 <b class="val" id="straightVal">0.0°</b></span><input type="range" id="straight" min="-15" max="15" step="0.1" value="0"></label>
+            <label><span class="lt">수직 맞추기 <b class="val" id="vertVal">0</b></span><input type="range" id="vert" min="-30" max="30" step="0.5" value="0"></label>
             <label><span class="lt">비율</span><select id="cropRatio">
               <option value="free">자유롭게</option><option value="orig">원본 비율</option>
               <option value="0.8">4:5 (인스타 세로)</option><option value="1">1:1</option><option value="0.75">3:4</option>
               <option value="1.7778">16:9</option><option value="0.5625">9:16</option></select></label>
           </div>
           <div class="row"><button id="cropReset" class="small">초기화</button><button id="cropApply" class="primary small">자르기 적용 (Enter)</button></div>
-          <div class="note">모서리를 끌면 크기, 안쪽을 끌면 위치가 바뀌어요. 수평은 기울어진 선이 격자와 나란해지게 맞추세요.</div>
+          <div class="note">모서리를 끌면 크기, 안쪽을 끌면 위치가 바뀌어요. 수평은 기울어진 선이, 수직은 위나 아래로 모인 세로선(사다리꼴)이 격자와 나란해지게 맞추세요. 위로 모이면 +, 아래로 모이면 −.</div>
           <div class="optSep"></div>
           <div class="lt"><b>📐 반듯하게 펴기</b> (비스듬히 찍혀 사다리꼴로 보이는 박스·설명서)</div>
           <div class="row"><button id="perspAi" class="small primary">🤖 AI로 모서리 찾기</button><button id="perspManual" class="small">직접 맞추기</button></div>
@@ -442,7 +443,7 @@
         <li>질감 살리기: 가죽·천 무늬 유지</li></ul></section>
       <section><h3>⛶ 자르기·회전·펴기 <kbd>C</kbd></h3><ul>
         <li>모서리 끌기 = 크기, 안쪽 끌기 = 위치, 비율 고르기(4:5 인스타 등)</li>
-        <li>90° 회전 · 수평 맞추기 슬라이더</li>
+        <li>90° 회전 · 수평 맞추기 · 수직 맞추기(위·아래로 모인 세로선 펴기)</li>
         <li><b>📐 반듯하게 펴기</b>: AI로 모서리 찾기 → 분홍 점 4개 맞추기 → <b>Enter</b></li></ul></section>
       <section><h3>🖼 배경 바꾸기 <kbd>G</kbd></h3><ul>
         <li>AI로 건프라만 남기고 배경을 검정/흰색으로</li>

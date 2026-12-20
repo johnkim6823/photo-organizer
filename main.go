@@ -27,7 +27,7 @@ var webRoot embed.FS
 
 const (
 	appID      = "gunpla-photo-tool"
-	appVersion = "2.7.1"
+	appVersion = "2.8.0"
 	prefPort   = 38517
 )
 
