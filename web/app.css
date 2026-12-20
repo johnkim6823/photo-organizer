@@ -403,7 +403,7 @@ button.danger:hover{background:#a52314;border-color:#a52314;color:#fff}
 .optPanel .optBody button.on:not(#subTools button),.optPanel .optBody button.primary{background:var(--tc);border-color:var(--tc);color:#fff}
 .optPanel .optBody button.primary:hover{background:color-mix(in srgb,var(--tc) 85%,#000);color:#fff}
 .optPanel .optBody button:disabled{opacity:.5}
-#btnDustAll,#btnStainAuto{border-width:2px!important;padding:10px 8px;font-size:15px;margin-top:6px;
+#btnAutoAll{border-width:2px!important;padding:10px 8px;font-size:15px;margin-top:6px;
   box-shadow:0 2px 6px color-mix(in srgb,var(--tc) 30%,transparent)}
 
 /* 보정 화면: 이전/다음 사진 */

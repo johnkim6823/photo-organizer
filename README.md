@@ -1,7 +1,15 @@
-# 건프라 사진 정리 (v2.7.0)
+# 건프라 사진 정리 · photo-organizer (v2.7.1)
 
 건프라 사진 폴더마다 **게시할 사진을 골라 순서대로 번호를 붙이고**, 먼지·얼룩·배경을 보정해서 인스타그램에 올릴 준비를 해 주는 Windows 프로그램입니다.
 exe 파일 하나로 실행되고, 사진은 PC 밖으로 나가지 않습니다.
+
+- **내려받기**: [Releases](https://github.com/johnkim6823/photo-organizer/releases/latest)의 `건프라사진정리.exe` (Windows 10/11, Edge 또는 Chrome 필요)
+- **변경 기록**: [CHANGELOG.md](CHANGELOG.md) · 함께 쓰는 라이브러리·모델: [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)
+- **직접 빌드** (Go 1.24 이상, 외부 패키지 없음):
+  ```
+  GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build -trimpath -ldflags "-H windowsgui -s -w" -o 건프라사진정리.exe .
+  ```
+- **테스트**: `go test ./...` (저장·되돌리기·폴더 구조), `node jstest/run.mjs` (이미지 처리·AI 지우개 창 나누기·펴기)
 
 ---
 

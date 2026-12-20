@@ -1,6 +1,6 @@
 // 이미지 처리 테스트: node jstest/run.mjs
-import { stainCore, stainSpots } from '../web/stain.js';
-import { healSpot, setSpot, minmax, minmaxNaive, boxFilter, _solveMembrane } from '../web/imgproc.js';
+import { stainCore } from '../web/stain.js';
+import { setSpot, changedSpots, minmax, minmaxNaive, boxFilter } from '../web/imgproc.js';
 import { planWindows, prepWindow, compositeWindow, N as LN } from '../web/lama.js';
 import { rectToQuad, warp, findQuad, outSize, quadOk, findQuadEdges, edgePrep, scoreQuad } from '../web/persp.js';
 let fail = 0;
@@ -53,22 +53,12 @@ function stats(buf, clean, wgt) {
   // 3. 검토: 덩어리 살리기/다시 지우기가 정확
   const rr = res.rect, before2 = new Uint8ClampedArray(rr.w * rr.h * 4);
   for (let y = 0; y < rr.h; y++) before2.set(b0.subarray(((y + rr.y) * W + rr.x) * 4, ((y + rr.y) * W + rr.x + rr.w) * 4), y * rr.w * 4);
-  const spots = stainSpots(buf, W, before2, rr, res), after2 = buf.slice();
+  const spots = changedSpots(buf, W, before2, rr), after2 = buf.slice();
   for (const sp of spots) setSpot(buf, W, before2, rr, sp, true);
   let d1 = 0; for (let i = 0; i < buf.length; i++) if (buf[i] !== b0[i]) d1++;
   for (const sp of spots) setSpot(buf, W, before2, rr, sp, false);
   let d2 = 0; for (let i = 0; i < buf.length; i++) if (buf[i] !== after2[i]) d2++;
   ok('검토: 모두 살리면 원본, 다시 지우면 결과 그대로', d1 === 0 && d2 === 0 && spots.length > 0, `원본과 다름 ${d1}, 결과와 다름 ${d2}, 덩어리 ${spots.length}`);
-}
-{ // 4. 먼지 제거: 초점이 같은 곳에서 가져오기 (위 = 선명한 무늬, 아래 = 흐린 무늬, 먼지는 흐린 쪽)
-  const w = 400, h = 400, buf = new Uint8ClampedArray(w * h * 4);
-  const noise = new Float32Array(w * h).map(() => (rnd() - 0.5) * 60);
-  const blur = boxFilter(boxFilter(noise, w, h, 3), w, h, 3);
-  for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) { const k = y * w + x, v = 100 + (y < 170 ? noise[k] : blur[k] * 2.2); const i = k * 4; buf[i] = buf[i + 1] = buf[i + 2] = v; buf[i + 3] = 255; }
-  for (let y = 220; y < 250; y++) for (let x = 185; x < 215; x++) if (Math.hypot(x - 200, y - 235) < 12) { const i = (y * w + x) * 4; buf[i] = buf[i + 1] = buf[i + 2] = 230; }
-  const res = healSpot(buf, w, h, 200, 235, 13, null);
-  const sy = 235 + res.off.dy;
-  ok('먼지 제거: 흐린 곳에서 가져옴 (선명한 위쪽 아님)', sy - 13 >= 170, `가져온 곳 y=${sy}`);
 }
 { // 5. 최소/최대 필터
   const a = new Float32Array(97 * 61).map(() => rnd() * 255);
@@ -88,31 +78,6 @@ function stats(buf, clean, wgt) {
     }
   }
   ok('상자 흐림 = 단순 계산', d < 1e-3, `최대 차이 ${d.toExponential(1)}`);
-}
-{ // 7. 먼지 제거의 경계 잇기(멀티그리드) = 정확한 답
-  for (const r of [30, 150]) {
-    const R = Math.ceil(r) + 2, bw = 2 * R + 1, bh = bw, n = bw * bh, cls = new Uint8Array(n), D = new Float32Array(n * 3);
-    const sum = [0, 0, 0]; let bn = 0;
-    for (let y = 0; y < bh; y++) for (let x = 0; x < bw; x++) {
-      const d = Math.hypot(x - R, y - R), j = y * bw + x;
-      if (d <= r) cls[j] = 1; else if (d <= r + 1.6) { cls[j] = 2; const an = Math.atan2(y - R, x - R); for (let c = 0; c < 3; c++) { D[j * 3 + c] = 10 * Math.sin(an * (c + 1)) + (rnd() - 0.5) * 12; sum[c] += D[j * 3 + c]; } bn++; }
-    }
-    for (let j = 0; j < n; j++) if (cls[j] === 1) for (let c = 0; c < 3; c++) D[j * 3 + c] = sum[c] / bn;
-    const ex = D.slice();
-    // 정확한 답: 아주 촘촘한 기준으로 오래 반복
-    const N = bw, om = 2 / (1 + Math.sin(Math.PI / N));
-    for (let it = 0; it < 20000; it++) {
-      let md = 0;
-      for (let j = 0; j < n; j++) {
-        if (cls[j] !== 1) continue;
-        for (let c = 0; c < 3; c++) { const v = (ex[(j - 1) * 3 + c] + ex[(j + 1) * 3 + c] + ex[(j - bw) * 3 + c] + ex[(j + bw) * 3 + c]) / 4, dd = v - ex[j * 3 + c]; ex[j * 3 + c] += om * dd; md = Math.max(md, Math.abs(dd)); }
-      }
-      if (md < 1e-6) break;
-    }
-    const t0 = performance.now(); _solveMembrane(D, cls, bw, bh); const ms = performance.now() - t0;
-    let e = 0; for (let j = 0; j < n; j++) if (cls[j] === 1) for (let c = 0; c < 3; c++) e = Math.max(e, Math.abs(D[j * 3 + c] - ex[j * 3 + c]));
-    ok(`먼지 제거 경계 잇기 = 정확한 답 (반지름 ${r})`, e < 0.1, `최대 차이 ${e.toFixed(3)}, ${ms.toFixed(0)}ms`);
-  }
 }
 
 // AI 지우개(LaMa) 준비·붙이기: 창 나누기, 원래 크기 그대로 넣기, 칠한 곳 밖은 안 바뀜, 줄였다 키워도 자리가 맞음

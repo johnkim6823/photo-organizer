@@ -1,4 +1,4 @@
-import { healSpot, refineMask, estimateForeground, alphaLUT, composeInto, stampBrush, removeDust, changedSpots, setSpot, releaseCaches } from './imgproc.js';
+import { refineMask, estimateForeground, alphaLUT, composeInto, stampBrush, removeDust, changedSpots, setSpot, releaseCaches } from './imgproc.js';
 import { stainCore, dilate, boxCut } from './stain.js';
 import { runIsnet, runLamaMany, lamaBatch, warmup, aiDevice } from './ai.js';
 import { planWindows, prepWindow, compositeWindow } from './lama.js';
@@ -12,17 +12,16 @@ const BG_TOOLS = ['rect', 'keep', 'erase', 'lassoErase', 'lassoKeep'];
 const topOf = t => BG_TOOLS.includes(t) ? 'bg' : t;
 const CFG_KEY = 'gpt.toolcfg.v1';
 const CFG = (() => {
-  const d = { dust: { size: 55, dust: 6, sens: 55, tex: true, ai: true }, auto: { dust: true, stain: true, ai: true, noBox: true }, heal: { size: 23 }, ai: { size: 18, instant: true }, stain: { size: 60, scale: 35, str: 100, mode: 'both', tex: true, sens: 50, floor: false }, keep: { size: 35, hard: 50, smart: false }, erase: { size: 35, hard: 50, smart: false }, lastBgSub: 'rect', lastTool: 'dust', split: false, v23: false, v26: false };
+  const d = { dust: { size: 55, dust: 6, sens: 55, tex: true, ai: true }, auto: { dust: true, stain: true, ai: true, noBox: true }, ai: { size: 18, instant: true }, stain: { scale: 35, mode: 'both', sens: 50 }, keep: { size: 35, hard: 50, smart: false }, erase: { size: 35, hard: 50, smart: false }, lastBgSub: 'rect', lastTool: 'dust', split: false, v23: false, v26: false };
   try { const v = JSON.parse(localStorage.getItem(CFG_KEY) || 'null'); if (v) for (const k of Object.keys(d)) d[k] = typeof d[k] === 'object' ? { ...d[k], ...(v[k] || {}) } : (v[k] ?? d[k]); } catch { }
   // v2.3: 먼지 제거(H)·얼룩 브러시가 빠지고 '자동 찾아 지우기'로 합쳐짐. 얼룩은 바닥만이 아니라 건프라 빼고 전체에서
-  if (!d.v23) { d.v23 = true; d.stain.floor = false; if (['heal', 'stain'].includes(d.lastTool)) d.lastTool = d.lastTool === 'heal' ? 'ai' : 'auto'; }
+  if (!d.v23) { d.v23 = true; if (['heal', 'stain'].includes(d.lastTool)) d.lastTool = d.lastTool === 'heal' ? 'ai' : 'auto'; }
   if (!d.v26) { d.v26 = true; d.auto.noBox = true; }
   return d;
 })();
 const saveCfg = () => { try { localStorage.setItem(CFG_KEY, JSON.stringify(CFG)); } catch { } };
 // 슬라이더 값(1~100) ↔ 실제 반지름(사진 px). 사진 짧은 변의 0.3%~21%
 const rOf = v => Math.max(1, Math.min(E.W, E.H) * 0.003 * Math.exp(v / 100 * Math.log(70)));
-const vOf = r => Math.max(1, Math.min(100, Math.round(100 * Math.log(r / (Math.min(E.W, E.H) * 0.003)) / Math.log(70))));
 const SUB_HELP = {
   rect: '사진 위에 <b>건프라만 감싸게 사각형</b>을 그리면 그 안에서 AI가 피사체를 찾아요. <b>Shift</b>를 누른 채 그리면 영역이 추가돼요.',
   keep: '칠한 곳이 <b>남아요</b>. AI가 놓친 부분(빔 사벨, 안테나 등)을 칠해서 살려요.',
@@ -76,11 +75,10 @@ async function start(opts, url, fromOrig) {
     W, H, base, bctx, out, octx, buf: id.data, src: new Uint8ClampedArray(id.data), cmp: null,
     mask: null, fg: null, fgDirty: false, bg: 'none', lastBg: prevBg || localStorage.getItem('gpt.lastBg') || 'black',
     lut: alphaLUT(+$('#edgeSoft').value, +$('#edgeShift').value), showMask: false,
-    tool: 'heal', view: { s: 1, tx: 0, ty: 0 }, undo: [], redo: [], active: null, lastR: Math.max(6, Math.round(Math.min(W, H) * 0.008)),
+    tool: 'dust', view: { s: 1, tx: 0, ty: 0 }, undo: [], redo: [],
     dirty: fromOrig, fromOrig, geom: null, ptr: null, op: null, compare: false, space: false, split: !!CFG.split,
   };
   $('#edSplit').classList.toggle('on', E.split);
-  E.lastR = rOf(CFG.heal.size);
   setTool(CFG.lastTool === 'crop' ? 'dust' : (CFG.lastTool || 'dust')); setBg('none', true);
   $('#showMask').checked = false;
   resize(); fit(); unbusy(); updateButtons();
@@ -124,7 +122,7 @@ function toImg(e) {
   return { x: (mx - E.view.tx) / E.view.s, y: (my - E.view.ty) / E.view.s, mx, my, rx };
 }
 function brushR(tool = E.tool) {
-  const v = tool === 'dust' ? CFG.dust.size : tool === 'stain' ? CFG.stain.size : tool === 'ai' ? CFG.ai.size : (CFG[tool]?.size ?? 35);
+  const v = tool === 'dust' ? CFG.dust.size : tool === 'ai' ? CFG.ai.size : (CFG[tool]?.size ?? 35);
   return rOf(v);
 }
 
@@ -173,9 +171,9 @@ function ringFor() {
   const op = E.op;
   if (!E.ptr || E.space || (op && op.kind !== 'dust' && op.kind !== 'stroke')) return null;
   const t = E.tool;
-  const r = t === 'heal' ? E.lastR : (t === 'dust' || t === 'stain' || t === 'ai' || t === 'keep' || t === 'erase') ? brushR() : 0;
+  const r = (t === 'dust' || t === 'ai' || t === 'keep' || t === 'erase') ? brushR() : 0;
   if (!r) return null;
-  return { r, color: t === 'keep' ? '#2ecc71' : t === 'erase' ? '#ff5a5a' : t === 'dust' ? '#ffc83c' : t === 'stain' ? '#5ab4ff' : t === 'ai' ? '#ff6ad5' : '#ffffff' };
+  return { r, color: t === 'keep' ? '#2ecc71' : t === 'erase' ? '#ff5a5a' : t === 'dust' ? '#ffc83c' : t === 'ai' ? '#ff6ad5' : '#ffffff' };
 }
 function drawMain(dpr, v, ox) {
   vctx.setTransform(dpr * v.s, 0, 0, dpr * v.s, ox + dpr * v.tx, dpr * v.ty);
@@ -189,29 +187,9 @@ function drawMain(dpr, v, ox) {
   if (cropMode) vctx.restore();
   const lw = 1 / v.s;
   if (cropMode) { drawCropOverlay(lw); zoomText(Math.round(v.s * 100) + '%'); return; }
-  const circle = (x, y, r, dash, color = '#fff') => {
-    vctx.setLineDash(dash ? [5 * lw, 4 * lw] : []);
-    vctx.lineWidth = 3 * lw; vctx.strokeStyle = 'rgba(0,0,0,.55)'; vctx.beginPath(); vctx.arc(x, y, r, 0, Math.PI * 2); vctx.stroke();
-    vctx.lineWidth = 1.5 * lw; vctx.strokeStyle = color; vctx.beginPath(); vctx.arc(x, y, r, 0, Math.PI * 2); vctx.stroke();
-    vctx.setLineDash([]);
-  };
+
   if (!E.compare) {
-    const a = E.active;
-    if (a && a.off) {
-      const sx = a.cx + a.off.dx, sy = a.cy + a.off.dy;
-      vctx.lineWidth = 1.5 * lw; vctx.strokeStyle = 'rgba(255,255,255,.85)';
-      const ang = Math.atan2(sy - a.cy, sx - a.cx);
-      vctx.beginPath(); vctx.moveTo(a.cx + Math.cos(ang) * a.r, a.cy + Math.sin(ang) * a.r); vctx.lineTo(sx - Math.cos(ang) * a.r, sy - Math.sin(ang) * a.r); vctx.stroke();
-      circle(a.cx, a.cy, a.r, false);
-      circle(sx, sy, a.r, true, '#ffd27a');
-      // 끌어 옮기는 손잡이 (가운데)
-      const hr = Math.max(a.r * 0.35, 9 * lw);
-      vctx.fillStyle = 'rgba(255,210,122,.28)'; vctx.beginPath(); vctx.arc(sx, sy, hr, 0, Math.PI * 2); vctx.fill();
-      vctx.lineWidth = 1.5 * lw; vctx.strokeStyle = '#ffd27a'; vctx.stroke();
-      vctx.beginPath(); vctx.moveTo(sx - hr * 0.6, sy); vctx.lineTo(sx + hr * 0.6, sy); vctx.moveTo(sx, sy - hr * 0.6); vctx.lineTo(sx, sy + hr * 0.6); vctx.stroke();
-    }
     const op = E.op;
-    if (op?.kind === 'spot') circle(op.cx, op.cy, Math.max(2, op.r || E.lastR), false, op.r ? '#fff' : '#bcd3ff');
     if (op?.kind === 'rect' && op.w) {
       vctx.setLineDash([6 * lw, 4 * lw]); vctx.lineWidth = 2 * lw; vctx.strokeStyle = '#2f6fde';
       vctx.fillStyle = 'rgba(47,111,222,.10)'; vctx.fillRect(op.x, op.y, op.w, op.h); vctx.strokeRect(op.x, op.y, op.w, op.h); vctx.setLineDash([]);
@@ -231,7 +209,7 @@ function drawMain(dpr, v, ox) {
     };
     if (E.aiPend) for (const pp of E.aiPend.paths) strokePath(pp.pts, pp.R, 'rgba(255,90,200,.38)');
     if (op?.kind === 'dust' && op.pts.length >= 2) {
-      strokePath(op.pts, brushR(), op.tool === 'stain' ? 'rgba(60,150,230,.35)' : op.tool === 'ai' ? 'rgba(255,90,200,.38)' : 'rgba(255,200,60,.35)');
+      strokePath(op.pts, brushR(), op.tool === 'ai' ? 'rgba(255,90,200,.38)' : 'rgba(255,200,60,.35)');
     }
     if (E.persp) drawPersp(lw);
     if (E.sizePv && performance.now() - E.sizePv.t < 2200) drawSizePreview(lw);
@@ -286,7 +264,7 @@ function pointerRing(x, y, r, color, lw) {
   vctx.fillStyle = 'rgba(0,0,0,.75)'; vctx.beginPath(); vctx.arc(x, y, 3 * lw, 0, Math.PI * 2); vctx.fill();
   vctx.fillStyle = color; vctx.beginPath(); vctx.arc(x, y, 1.8 * lw, 0, Math.PI * 2); vctx.fill();
 }
-function cursorFor() { if (E.review) return E.space ? 'grab' : 'crosshair'; return E.space || E.tool === 'pan' ? 'grab' : ['heal', 'dust', 'stain', 'ai', 'keep', 'erase'].includes(E.tool) ? 'none' : E.tool === 'auto' ? 'default' : 'crosshair'; }
+function cursorFor() { if (E.review) return E.space ? 'grab' : 'crosshair'; return E.space || E.tool === 'pan' ? 'grab' : ['dust', 'ai', 'keep', 'erase'].includes(E.tool) ? 'none' : E.tool === 'auto' ? 'default' : 'crosshair'; }
 function cmpCanvas() {
   if (!E.cmp) { E.cmp = document.createElement('canvas'); E.cmp.width = E.W; E.cmp.height = E.H; E.cmp.getContext('2d').putImageData(new ImageData(E.src, E.W, E.H), 0, 0); }
   return E.cmp;
@@ -350,52 +328,12 @@ function swapEntry(en) {
   }
   requestDraw();
 }
-function undo() { const en = E.undo.pop(); if (!en) return; E.active = null; swapEntry(en); E.redo.push(en); updateButtons(); }
-function redo() { const en = E.redo.pop(); if (!en) return; E.active = null; swapEntry(en); E.undo.push(en); updateButtons(); }
+function undo() { const en = E.undo.pop(); if (!en) return; swapEntry(en); E.redo.push(en); updateButtons(); }
+function redo() { const en = E.redo.pop(); if (!en) return; swapEntry(en); E.undo.push(en); updateButtons(); }
 function updateButtons() {
   if (!E) return;
   $('#edUndo').disabled = !E.undo.length; $('#edRedo').disabled = !E.redo.length;
   $('#edApply').disabled = !E.dirty;
-}
-
-/* ---------- 먼지 제거 ---------- */
-function spotRect(cx, cy, r) {
-  const R = Math.ceil(r) + 2;
-  const x0 = Math.max(0, Math.floor(cx - R)), y0 = Math.max(0, Math.floor(cy - R));
-  const x1 = Math.min(E.W, Math.ceil(cx + R) + 1), y1 = Math.min(E.H, Math.ceil(cy + R) + 1);
-  return { x: x0, y: y0, w: x1 - x0, h: y1 - y0 };
-}
-function applyHeal(cx, cy, r, off) {
-  const rect = spotRect(cx, cy, r);
-  if (rect.w < 3 || rect.h < 3) return null;
-  const before = getRegion(E.buf, 4, rect);
-  const res = healSpot(E.buf, E.W, E.H, cx, cy, r, off);
-  if (!res) { setRegion(E.buf, 4, rect, before); return null; }
-  updateBase(rect);
-  if (E.mask) { invalidateFG(rect); scheduleFG(); }
-  composeRect(rect.x, rect.y, rect.x + rect.w, rect.y + rect.h);
-  return { rect, before, off: res.off };
-}
-function newSpot(cx, cy, r) {
-  const res = applyHeal(cx, cy, r, null);
-  if (!res) { ui.toast(cx < 0 || cy < 0 || cx >= E.W || cy >= E.H ? '사진 바깥을 눌렀어요. 사진 위에서 지워 주세요' : '여기서는 지울 수 없어요'); return; }
-  const en = { kind: 'pix', r: res.rect, data: res.before };
-  pushUndo(en);
-  E.active = { cx, cy, r, off: res.off, entry: en };
-  requestDraw();
-}
-function moveActiveSource(nx, ny) {
-  const a = E.active; if (!a) return;
-  const dx = Math.round(nx - a.cx), dy = Math.round(ny - a.cy);
-  // 이 점이 마지막 작업일 때만 다시 계산
-  if (E.undo[E.undo.length - 1] !== a.entry) return;
-  setRegion(E.buf, 4, a.entry.r, a.entry.data);
-  const res = healSpot(E.buf, E.W, E.H, a.cx, a.cy, a.r, { dx, dy });
-  updateBase(a.entry.r);
-  if (E.mask) { invalidateFG(a.entry.r); scheduleFG(); }
-  composeRect(a.entry.r.x, a.entry.r.y, a.entry.r.x + a.entry.r.w, a.entry.r.y + a.entry.r.h);
-  a.off = res ? res.off : a.off;
-  requestDraw();
 }
 
 /* ---------- 배경 ---------- */
@@ -502,24 +440,6 @@ function dustDab(p) {
 }
 // 얼룩 크기 슬라이더(1~100) → 사진 px (짧은 변의 0.6%~8.5%)
 const stainS = v => Math.round(Math.min(E.W, E.H) * (0.005 + v / 100 * 0.08));
-async function runStain(sel, rect) {
-  const S = stainS(CFG.stain.scale);
-  const big = (rect.w + 4 * S) * (rect.h + 4 * S) > 1.5e6;
-  if (big) { busy('얼룩 펴는 중…'); await new Promise(res => setTimeout(res, 30)); }
-  const pad = 2 * S + 4, rr = { x: Math.max(0, rect.x - pad), y: Math.max(0, rect.y - pad) };   // stainCore가 다루는 범위와 같게
-  rr.w = Math.min(E.W, rect.x + rect.w + pad) - rr.x; rr.h = Math.min(E.H, rect.y + rect.h + pad) - rr.y;
-  const before = getRegion(E.buf, 4, rr);
-  let n = 0;
-  try { n = stainCore(E.buf, E.W, E.H, { rect, sel, S, strength: CFG.stain.str / 100, mode: CFG.stain.mode, texMatch: CFG.stain.tex }).changed; }
-  catch (e) { setRegion(E.buf, 4, rr, before); ui.toast('얼룩을 펴다가 문제가 생겼어요: ' + e.message, 4000); n = 0; }
-  finally { if (big) unbusy(); }
-  if (!n) { setRegion(E.buf, 4, rr, before); ui.toast('여기는 바꿀 얼룩이 없어요. 얼룩 크기를 키우거나 지울 얼룩 종류를 바꿔 보세요', 3500); return; }
-  pushUndo({ kind: 'pix', r: rr, data: before });
-  E.active = null;
-  updateBase(rr); if (E.mask) { invalidateFG(rr); scheduleFG(); }
-  composeRect(rr.x, rr.y, rr.x + rr.w, rr.y + rr.h); requestDraw();
-  ui.toast('얼룩을 폈어요. 덜 지워졌으면 한 번 더 칠하세요 (되돌리기 Ctrl+Z)', 2500);
-}
 async function runDust(sel, rect, review = false) {
   const r = CFG.dust.dust, sens = CFG.dust.sens, tex = CFG.dust.tex;
   const big = rect.w * rect.h > 2.5e6;
@@ -549,7 +469,6 @@ async function runDust(sel, rect, review = false) {
     return;
   }
   pushUndo({ kind: 'pix', r: rr, data: before });
-  E.active = null;
   updateBase(rr); if (E.mask) { invalidateFG(rr); scheduleFG(); }
   composeRect(rr.x, rr.y, rr.x + rr.w, rr.y + rr.h); requestDraw();
   ui.toast(`먼지를 정리했어요${viaAi ? ' (AI로 채움)' : ''}. 마음에 안 들면 Ctrl+Z`, 2500);
@@ -576,7 +495,6 @@ async function runAiErase(sel, rect) {
   }
   unbusy();
   pushUndo({ kind: 'pix', r: rr, data: before });
-  E.active = null;
   updateBase(rr); if (E.mask) { invalidateFG(rr); scheduleFG(); }
   composeRect(rr.x, rr.y, rr.x + rr.w, rr.y + rr.h); requestDraw();
   const big = plan.wins.some(w => !w.native);
@@ -754,7 +672,7 @@ function startReview(R) {
   $('#rvHow').textContent = E.review.how || '';
   $('#rvTime').textContent = E.review.timing || ''; $('#rvTime').hidden = !E.review.timing;
   $('#rvBlueTxt').hidden = !R.spots.some(sp => sp.kind === 'stain');
-  E.active = null; E.op = null;
+  E.op = null;
   $('#editor').classList.add('reviewing');
   $('#dustReview').hidden = false;
   $('#rvCount').textContent = R.spots.length.toLocaleString();
@@ -932,7 +850,7 @@ function setImage(st) {
   E.W = st.W; E.H = st.H; E.buf = st.buf; E.src = st.src; E.mask = st.mask;
   E.base.width = E.W; E.base.height = E.H; E.bctx.putImageData(new ImageData(E.buf, E.W, E.H), 0, 0);
   E.out.width = E.W; E.out.height = E.H;
-  E.cmp = null; E.fg = null; E.active = null; E.geom = null; E.subj = null;
+  E.cmp = null; E.fg = null; E.geom = null; E.subj = null;
   if (E.mask) computeFG();
   composeAll();
   if (E.tool === 'crop') { resetGeom(); }
@@ -966,7 +884,6 @@ function applyGeom() {
   }
   pushUndo({ kind: 'geom', state: { W: E.W, H: E.H, buf: E.buf, src: E.src, mask: E.mask } });
   setImage({ W: r.w, H: r.h, buf, src, mask });
-  E.lastR = rOf(CFG.heal.size);
   setTool(E.prevTool && E.prevTool !== 'crop' ? E.prevTool : 'dust');
   ui.toast(`잘랐어요 (${r.w} × ${r.h}). 되돌리려면 Ctrl+Z`);
 }
@@ -1088,20 +1005,12 @@ cv.addEventListener('pointerdown', e => {
     if (E.persp) { const k = perspHit(p); E.op = k >= 0 ? { kind: 'persp', k } : { kind: 'pan', mx: p.rx, my: p.my, tx: E.view.tx, ty: E.view.ty }; requestDraw(); return; }
     E.op = cropHit(p); requestDraw(); return;
   }
-  if (E.tool === 'dust' || E.tool === 'stain' || E.tool === 'ai') {
+  if (E.tool === 'dust' || E.tool === 'ai') {
     const sel = E.tool === 'ai' && E.aiPend ? E.aiPend.sel : new Uint8Array(E.W * E.H);   // 모아서 지우기: 칠한 곳을 이어서 모음
     E.op = { kind: 'dust', tool: E.tool, sel, last: p, pts: [p.x, p.y], bx0: E.W, by0: E.H, bx1: 0, by1: 0 };
     dustDab(p); requestDraw(); return;
   }
-  if (E.tool === 'heal') {
-    const a = E.active;
-    // 점선 원(가져온 곳)은 가운데를 잡을 때만 옮김 → 그 근처 먼지 클릭과 헷갈리지 않게
-    if (a?.off && Math.hypot(p.x - (a.cx + a.off.dx), p.y - (a.cy + a.off.dy)) <= Math.max(a.r * 0.35, 9 / E.view.s)) {
-      E.op = { kind: 'src', sx: p.x, sy: p.y, ox: a.off.dx, oy: a.off.dy }; return;
-    }
-    // 클릭 = 마우스 원 크기 그대로 지우기. Shift를 누른 채 끌 때만 크기 바꾸기
-    E.op = { kind: 'spot', cx: p.x, cy: p.y, r: 0, sizing: e.shiftKey };
-  } else if (E.tool === 'rect') {
+  if (E.tool === 'rect') {
     E.op = { kind: 'rect', x0: p.x, y0: p.y, x: p.x, y: p.y, w: 0, h: 0, add: e.shiftKey };
   } else if (E.tool === 'lassoErase' || E.tool === 'lassoKeep') {
     E.op = { kind: 'lasso', pts: [p.x, p.y], last: p };
@@ -1125,8 +1034,6 @@ cv.addEventListener('pointermove', e => {
     requestDraw(); return;
   }
   if (op.kind === 'pan') { E.view.tx = op.tx + p.rx - op.mx; E.view.ty = op.ty + p.my - op.my; }
-  else if (op.kind === 'spot') { if (op.sizing || e.shiftKey) { op.sizing = true; op.r = Math.hypot(p.x - op.cx, p.y - op.cy); if (op.r * E.view.s < 3) op.r = 0; } }
-  else if (op.kind === 'src') { const a = E.active; a.off = { dx: Math.round(op.ox + p.x - op.sx), dy: Math.round(op.oy + p.y - op.sy) }; }
   else if (op.kind === 'rvRect') {
     op.x = Math.min(op.x0, p.x); op.y = Math.min(op.y0, p.y); op.w = Math.abs(p.x - op.x0); op.h = Math.abs(p.y - op.y0);
     op.moved = op.moved || Math.hypot(p.rx - op.mx, p.my - op.my) > 4;
@@ -1169,20 +1076,11 @@ const endPointer = () => {
     if (op.bx1 > op.bx0) {
       const rect = { x: op.bx0, y: op.by0, w: op.bx1 - op.bx0, h: op.by1 - op.by0 };
       if (op.tool === 'ai') aiStroke(op, rect);
-      else (op.tool === 'stain' ? runStain : runDust)(op.sel, rect);
+      else runDust(op.sel, rect);
     }
     requestDraw(); return;
   }
-  if (op.kind === 'spot') {
-    let r = op.r || E.lastR;
-    r = Math.max(2, Math.min(Math.min(E.W, E.H) / 4, r));
-    if (op.r) { E.lastR = r; CFG.heal.size = vOf(r); saveCfg(); syncOpts(); }
-    newSpot(op.cx, op.cy, r);
-  } else if (op.kind === 'src') {
-    const a = E.active;
-    if (Math.hypot(a.off.dx, a.off.dy) < a.r * 2 + 1) { a.off = { dx: op.ox, dy: op.oy }; ui.toast('가져올 곳이 지울 곳과 겹쳐요. 조금 더 멀리 옮겨 주세요'); }
-    else moveActiveSource(a.cx + a.off.dx, a.cy + a.off.dy);
-  } else if (op.kind === 'rect') {
+  if (op.kind === 'rect') {
     if (op.w * E.view.s > 12 && op.h * E.view.s > 12) runAI({ x: op.x, y: op.y, w: op.w, h: op.h }, op.add);
   } else if (op.kind === 'lasso') {
     if (op.pts.length >= 6) applyLasso(op.pts, E.tool === 'lassoKeep');
@@ -1210,7 +1108,7 @@ function setTool(t) {
   if (t === 'bg') t = CFG.lastBgSub || 'rect';
   if (t === 'crop' && E.tool !== 'crop') E.prevTool = E.tool;
   if (t !== 'crop' && E.persp) { E.persp = null; $('#perspRow').hidden = true; }
-  E.tool = t; E.active = t === 'heal' ? E.active : null;
+  E.tool = t;
   const top = topOf(t);
   if (BG_TOOLS.includes(t)) CFG.lastBgSub = t;
   CFG.lastTool = t; saveCfg();
@@ -1401,13 +1299,10 @@ document.addEventListener('keydown', e => {
   else if (k === '[' || k === ']') {
     const d = k === ']' ? 5 : -5, cl = v => Math.max(1, Math.min(100, v + d));
     if (E.tool === 'dust') CFG.dust.size = cl(CFG.dust.size);
-    else if (E.tool === 'stain') CFG.stain.size = cl(CFG.stain.size);
     else if (E.tool === 'ai') CFG.ai.size = cl(CFG.ai.size);
     else if (E.tool === 'keep' || E.tool === 'erase') CFG[E.tool].size = cl(CFG[E.tool].size);
-    else if (E.tool === 'heal') { CFG.heal.size = cl(vOf(E.lastR)); E.lastR = rOf(CFG.heal.size); }
     saveCfg(); syncOpts(); requestDraw();
   }
-  else if ((e.key === 'Delete' || e.key === 'Backspace') && E.active && E.undo[E.undo.length - 1] === E.active.entry) { undo(); E.redo.pop(); updateButtons(); }
   else if (e.key === 'Escape') $('#edCancel').click();
 });
 document.addEventListener('keyup', e => {

@@ -380,41 +380,6 @@ export function stainCore(buf, W, H, o) {
   return { changed, rect, comps, label, grid: { rx, ry, rw, rh, f, qw, qh } };
 }
 
-/* 검토 화면용: 덩어리마다 바뀐 픽셀 목록을 만들어 하나씩 원래대로/다시 고칠 수 있게
-   before = 영역(rr) RGBA 사본. 반환 spot = {x, y, rx, ry(타원 반지름), px(영역 안 번호), after, keep} */
-export function stainSpots(buf, W, before, rr, res) {
-  const { comps, label, grid } = res; if (!comps.length) return [];
-  const { rx, ry, rw, rh, f, qw } = grid, nC = comps.length;
-  // 겹치는 범위(rr ∩ 계산 범위)만 훑기
-  const gx0 = Math.max(rx, rr.x), gy0 = Math.max(ry, rr.y), gx1 = Math.min(rx + rw, rr.x + rr.w), gy1 = Math.min(ry + rh, rr.y + rr.h);
-  const xq = new Int32Array(Math.max(0, gx1 - gx0)); for (let gx = gx0; gx < gx1; gx++) xq[gx - gx0] = ((gx - rx) / f) | 0;
-  const cntArr = new Int32Array(nC);
-  const scan = (visit) => {
-    for (let gy = gy0; gy < gy1; gy++) {
-      const lrow = (((gy - ry) / f) | 0) * qw;
-      let i = (gy * W + gx0) * 4, j = ((gy - rr.y) * rr.w + gx0 - rr.x) * 4;
-      for (let gx = gx0; gx < gx1; gx++, i += 4, j += 4) {
-        const l = label[lrow + xq[gx - gx0]]; if (l < 0) continue;
-        if (buf[i] === before[j] && buf[i + 1] === before[j + 1] && buf[i + 2] === before[j + 2]) continue;
-        visit(l, gx, gy, i, j >> 2);
-      }
-    }
-  };
-  scan((l) => { cntArr[l]++; });
-  const P = comps.map((c, i) => new Int32Array(cntArr[i])), A = comps.map((c, i) => new Uint8ClampedArray(cntArr[i] * 4)), fill = new Int32Array(nC);
-  const bb = new Float64Array(nC * 4); for (let i = 0; i < nC; i++) { bb[i * 4] = bb[i * 4 + 1] = Infinity; bb[i * 4 + 2] = bb[i * 4 + 3] = -Infinity; }
-  scan((l, gx, gy, i, p) => {
-    const t = fill[l]++, B = l * 4;
-    if (gx < bb[B]) bb[B] = gx; if (gy < bb[B + 1]) bb[B + 1] = gy; if (gx > bb[B + 2]) bb[B + 2] = gx; if (gy > bb[B + 3]) bb[B + 3] = gy;
-    P[l][t] = p;
-    A[l][t * 4] = buf[i]; A[l][t * 4 + 1] = buf[i + 1]; A[l][t * 4 + 2] = buf[i + 2]; A[l][t * 4 + 3] = buf[i + 3];
-  });
-  return comps.map((c, i) => {
-    const x0 = rx + c.bx * f, y0 = ry + c.by * f, bw = c.bw * f, bh = c.bh * f, B = i * 4;
-    return { x: x0 + bw / 2, y: y0 + bh / 2, r: Math.max(bw, bh) / 2, rx: bw / 2 + 6, ry: bh / 2 + 6, bx: bb[B], by: bb[B + 1], bw: bb[B + 2] - bb[B] + 1, bh: bb[B + 3] - bb[B + 1] + 1, px: P[i], after: A[i], keep: false, strength: c.mean };
-  }).filter(sp => sp.px.length);
-}
-
 /* 박스 아래 모서리(가로로 길게 곧은 경계) 찾기 — G: 줄인 밝기, sb: 건프라(가린 곳 빼고 셈)
    어두운 박스와 검은 매트처럼 차이가 작아도, 한 방향으로 곧게 이어진 경계는 잘 보임 */
 export function boxEdgeLine(G, qw, qh, sb) {
