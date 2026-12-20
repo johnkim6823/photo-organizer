@@ -102,66 +102,6 @@ export function bilinear(a, w, h, x, y) {
   return (a[y0 * w + x0] * (1 - fx) + a[y0 * w + x1] * fx) * (1 - fy) + (a[y1 * w + x0] * (1 - fx) + a[y1 * w + x1] * fx) * fy;
 }
 
-/* ---------------- 가장자리 색 번짐 제거 ----------------
-   경계(반투명) 픽셀의 색을 가장 가까운 '확실한 피사체' 픽셀 색으로 대체 → 검정/흰 배경에 옛 배경색 테두리가 안 남게 */
-let _fgNear = null, _fgDist = null;
-// 편집기를 닫을 때 큰 임시 버퍼를 놓아줌
-export function releaseCaches() { _fgNear = _fgDist = null; _mmLine = _mmG = _mmH = null; }
-export function estimateForeground(buf, mask, W, H, fg, maxDist = 14) {
-  const N = W * H;
-  fg = fg || new Uint8ClampedArray(N * 4);
-  if (!_fgNear || _fgNear.length !== N) { _fgNear = new Int32Array(N); _fgDist = new Float32Array(N); }
-  const near = _fgNear.fill(-1), dist = _fgDist.fill(1e9);
-  let minX = W, minY = H, maxX = -1, maxY = -1;
-  for (let i = 0; i < N; i++) {
-    const m = mask[i];
-    if (m > 8) {
-      const x = i % W, y = (i - x) / W;
-      if (x < minX) minX = x; if (x > maxX) maxX = x; if (y < minY) minY = y; if (y > maxY) maxY = y;
-      if (m >= 247) { near[i] = i; dist[i] = 0; }
-    }
-  }
-  if (maxX < 0) return fg;
-  const relax = (i, j, x, y) => {
-    const s = near[j]; if (s < 0) return;
-    const sx = s % W, sy = (s - sx) / W;
-    const d = (sx - x) * (sx - x) + (sy - y) * (sy - y);
-    if (d < dist[i]) { dist[i] = d; near[i] = s; }
-  };
-  for (let y = minY; y <= maxY; y++) for (let x = minX; x <= maxX; x++) {
-    const i = y * W + x; if (mask[i] <= 8 || mask[i] >= 247) continue;
-    if (x > 0) relax(i, i - 1, x, y);
-    if (y > 0) { relax(i, i - W, x, y); if (x > 0) relax(i, i - W - 1, x, y); if (x < W - 1) relax(i, i - W + 1, x, y); }
-  }
-  for (let y = maxY; y >= minY; y--) for (let x = maxX; x >= minX; x--) {
-    const i = y * W + x; if (mask[i] <= 8 || mask[i] >= 247) continue;
-    if (x < W - 1) relax(i, i + 1, x, y);
-    if (y < H - 1) { relax(i, i + W, x, y); if (x < W - 1) relax(i, i + W + 1, x, y); if (x > 0) relax(i, i + W - 1, x, y); }
-  }
-  const md2 = maxDist * maxDist;
-  for (let y = minY; y <= maxY; y++) for (let x = minX; x <= maxX; x++) {
-    const i = y * W + x, m = mask[i], k = i * 4;
-    if (m <= 8 || m >= 247 || near[i] < 0 || dist[i] > md2) { fg[k + 3] = 0; continue; }
-    const s = near[i] * 4;
-    // 피사체 쪽에 가까울수록 원래 색을 더 살림
-    const t = Math.max(0, Math.min(1, (m / 255 - 0.55) / 0.42));
-    const tt = t * t * (3 - 2 * t);
-    fg[k] = buf[s] * (1 - tt) + buf[k] * tt;
-    fg[k + 1] = buf[s + 1] * (1 - tt) + buf[k + 1] * tt;
-    fg[k + 2] = buf[s + 2] * (1 - tt) + buf[k + 2] * tt;
-    fg[k + 3] = 255;
-  }
-  // 바깥 영역은 무효 표시
-  for (let y = 0; y < H; y++) {
-    if (y >= minY && y <= maxY) {
-      for (let x = 0; x < minX; x++) fg[(y * W + x) * 4 + 3] = 0;
-      for (let x = maxX + 1; x < W; x++) fg[(y * W + x) * 4 + 3] = 0;
-    } else {
-      for (let x = 0; x < W; x++) fg[(y * W + x) * 4 + 3] = 0;
-    }
-  }
-  return fg;
-}
 
 // 마스크 값(0~255) → 불투명도(0~1) 변환표. soft: 0(선명)~100(부드럽게), shift: -10(줄이기)~+10(늘리기)
 export function alphaLUT(soft, shift) {
@@ -193,25 +133,19 @@ export function mosaicBlocks(buf, W, H, B, prev, rect) {
 }
 
 // mask: 255 = 그대로(선명), 0 = 배경. mode 'mosaic'이면 배경 자리를 모자이크(mos) 칸 색으로
-export function composeInto(out, ow, buf, mask, fg, W, x0, y0, x1, y1, lut, mode, showMask, mos) {
-  const C = mode === 'white' ? 255 : 0, mz = mode === 'mosaic' && mos;
+export function composeInto(out, ow, buf, mask, W, x0, y0, x1, y1, lut, mos, showMask) {
   for (let y = y0; y < y1; y++) {
     let o = ((y - y0) * ow) * 4;
     for (let x = x0; x < x1; x++, o += 4) {
       const i = y * W + x, k = i * 4;
       let r = buf[k], g = buf[k + 1], b = buf[k + 2];
-      if (mask && (mode !== 'none' || showMask)) {
+      if (mask && (mos || showMask)) {
         const a = lut[mask[i]];
         if (showMask) {
           if (a < 1) { const t = (1 - a) * 0.6; r = r * (1 - t) + 255 * t; g = g * (1 - t) + 40 * t; b = b * (1 - t) + 60 * t; }
-        } else if (a < 1) {
-          if (mz) {
-            const o = (((y / mos.B) | 0) * mos.bw + ((x / mos.B) | 0)) * 3, t = 1 - a;
-            r = r * a + mos.avg[o] * t; g = g * a + mos.avg[o + 1] * t; b = b * a + mos.avg[o + 2] * t;
-          } else {
-            if (fg && fg[k + 3]) { r = fg[k]; g = fg[k + 1]; b = fg[k + 2]; }
-            r = r * a + C * (1 - a); g = g * a + C * (1 - a); b = b * a + C * (1 - a);
-          }
+        } else if (a < 1 && mos) {
+          const o = (((y / mos.B) | 0) * mos.bw + ((x / mos.B) | 0)) * 3, t = 1 - a;
+          r = r * a + mos.avg[o] * t; g = g * a + mos.avg[o + 1] * t; b = b * a + mos.avg[o + 2] * t;
         }
       }
       out[o] = r; out[o + 1] = g; out[o + 2] = b; out[o + 3] = 255;
@@ -250,6 +184,8 @@ export function stampBrush(mask, W, H, cx, cy, R, hard, keep, buf, smart) {
    가까운 곳의 잔무늬(가죽·천 질감)를 다시 얹는다. sel: 적용할 영역(0/그외), null이면 전체 */
 // 최소/최대 필터 (van Herk–Gil–Werman): 반지름 r과 상관없이 픽셀당 몇 번의 비교만 함
 let _mmLine = null, _mmG = null, _mmH = null;
+// 편집기를 닫을 때 큰 임시 버퍼를 놓아줌
+export function releaseCaches() { _bfTmp = null; _mmLine = _mmG = _mmH = null; }
 function mmRow(src, so, dst, d0, L, r, isMax) {
   const k = 2 * r + 1, id = isMax ? -Infinity : Infinity;
   const Pk = Math.ceil((L + 2 * r) / k) * k;

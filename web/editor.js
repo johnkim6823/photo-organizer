@@ -1,7 +1,7 @@
-import { refineMask, estimateForeground, alphaLUT, composeInto, mosaicBlocks, stampBrush, removeDust, changedSpots, setSpot, releaseCaches } from './imgproc.js';
+import { refineMask, alphaLUT, composeInto, mosaicBlocks, stampBrush, removeDust, changedSpots, setSpot, releaseCaches } from './imgproc.js';
 import { stainCore, dilate, boxCut } from './stain.js';
 import { spotFeatures, dustCandidates, harvest, diffMask, train, predict, upsampleProb, P_DROP, P_KEEP, LEARN_MIN } from './learn.js';
-import { runIsnet, runLamaMany, lamaBatch, warmup, aiDevice } from './ai.js';
+import { runIsnet, runLamaMany, lamaBatch, warmup, aiDevice, aiIdle, aiShutdown } from './ai.js';
 import { planWindows, prepWindow, compositeWindow } from './lama.js';
 import { findQuad, findQuadEdges, edgePrep, scoreQuad, quadOk, outSize, warp, rectToQuad } from './persp.js';
 
@@ -40,11 +40,10 @@ export function openEditor(opts) {
 
 function close(result) {
   $('#editor').hidden = true;
-  clearTimeout(fgTimer);
   if (E?.review) { E.review.beforeCv.width = 1; E.review = null; }
   $('#editor').classList.remove('reviewing'); $('#dustReview').hidden = true;
-  if (E) { E.buf = E.src = E.mask = E.fg = E.subj = null; E.base.width = E.out.width = 1; if (E.cmp) E.cmp.width = 1; }
-  releaseCaches();
+  if (E) { E.buf = E.src = E.mask = E.subj = E.mos = null; E.undo = E.redo = []; E.base.width = E.out.width = 1; if (E.cmp) E.cmp.width = 1; }
+  releaseCaches(); aiIdle();
   E = null;
   const d = done; done = null;
   if (d) d(result);
@@ -54,7 +53,7 @@ async function start(opts, url, fromOrig) {
   Object.assign(ui, opts);
   setTimeout(() => { if (E && ui.api) warmup({ ...ui, busy }); }, 1500);
   learnLoad();   // 배운 기록 불러오기 (자동 찾기에서 씀)
-  try { if (localStorage.getItem('gpt.test')) window.__gpt = { get E() { return E; }, get LEARN() { return LEARN; } }; } catch { /* 시험용 */ }   // AI를 뒤에서 미리 준비 (GPU·모델 있을 때만)
+  try { if (localStorage.getItem('gpt.test')) window.__gpt = { get E() { return E; }, get LEARN() { return LEARN; }, aiShutdown }; } catch { /* 시험용 */ }   // AI를 뒤에서 미리 준비 (GPU·모델 있을 때만)
   $('#editor').hidden = false;
   $('#edName').textContent = opts.item.name;
   const nv = opts.nav;
@@ -76,7 +75,7 @@ async function start(opts, url, fromOrig) {
   octx.putImageData(id, 0, 0);
   E = {
     W, H, base, bctx, out, octx, buf: id.data, src: new Uint8ClampedArray(id.data), cmp: null,
-    mask: null, fg: null, fgDirty: false, bg: 'none', lastBg: 'mosaic', mos: null,
+    mask: null, bg: 'none', mos: null,
     lut: alphaLUT(+$('#edgeSoft').value, +$('#edgeShift').value), showMask: false,
     tool: 'dust', view: { s: 1, tx: 0, ty: 0 }, undo: [], redo: [],
     dirty: fromOrig, fromOrig, geom: null, ptr: null, op: null, compare: false, space: false, split: !!CFG.split,
@@ -282,7 +281,7 @@ function composeRect(x0, y0, x1, y1) {
   for (let y = y0; y < y1; y += BAND) {
     const ye = Math.min(y1, y + BAND), w = x1 - x0;
     const id = E.octx.createImageData(w, ye - y);
-    composeInto(id.data, w, E.buf, E.mask, E.fg, E.W, x0, y, x1, ye, E.lut, E.bg, E.showMask, E.bg === 'mosaic' ? mosOf() : null);
+    composeInto(id.data, w, E.buf, E.mask, E.W, x0, y, x1, ye, E.lut, E.bg === 'mosaic' ? mosOf() : null, E.showMask);
     E.octx.putImageData(id, x0, y);
   }
 }
@@ -291,20 +290,6 @@ function updateBase(r) { E.bctx.putImageData(new ImageData(E.buf, E.W, E.H), 0, 
 // 모자이크 칸 크기: 슬라이더 1~100 → 사진 짧은 변의 0.5%~5.5%
 const mosB = () => Math.max(4, Math.round(Math.min(E.W, E.H) * (0.005 + CFG.mos.size / 100 * 0.05)));
 function mosOf() { const B = mosB(); if (!E.mos || E.mos.B !== B || E.mos.bw !== Math.ceil(E.W / B) || E.mos.bh !== Math.ceil(E.H / B)) E.mos = mosaicBlocks(E.buf, E.W, E.H, B); return E.mos; }
-let fgTimer = 0;
-function scheduleFG(delay = 250) {
-  E.fgDirty = true; clearTimeout(fgTimer);
-  fgTimer = setTimeout(() => { if (!E) return; computeFG(); composeAll(); }, delay);
-}
-function computeFG() {
-  if (!E.mask || E.bg === 'mosaic' || E.bg === 'none') { E.fgDirty = false; return; }   // 모자이크는 가장자리 색 정리가 필요 없음
-  E.fg = estimateForeground(E.buf, E.mask, E.W, E.H, E.fg, Math.max(6, Math.round(Math.min(E.W, E.H) / 220)));
-  E.fgDirty = false;
-}
-function invalidateFG(r) {
-  if (!E.fg) return;
-  for (let y = r.y; y < r.y + r.h; y++) for (let x = r.x; x < r.x + r.w; x++) E.fg[(y * E.W + x) * 4 + 3] = 0;
-}
 
 /* ---------- 실행 취소 ---------- */
 function getRegion(arr, ch, r) {
@@ -315,15 +300,46 @@ function getRegion(arr, ch, r) {
 function setRegion(arr, ch, r, data) {
   for (let y = 0; y < r.h; y++) arr.set(data.subarray(y * r.w * ch, (y + 1) * r.w * ch), ((r.y + y) * E.W + r.x) * ch);
 }
-function pushUndo(en) { E.undo.push(en); if (E.undo.length > 40) E.undo.shift(); E.redo = []; E.dirty = true; updateButtons(); }
+/* 되돌리기 기록: 보정은 바뀐 픽셀만 남기고(먼지 수백 곳을 지워도 사진 전체를 복사하지 않게),
+   전체 크기에 한도를 둬서 오래된 것부터 버림 (가장 최근 것은 늘 남김) */
+const UNDO_BUDGET = 400e6;
+function undoSize(en) {
+  if (en.kind === 'geom') { const st = en.state; return (st.buf?.byteLength || 0) + (st.src?.byteLength || 0) + (st.mask?.byteLength || 0); }
+  return (en.data?.byteLength || 0) + (en.idx?.byteLength || 0);
+}
+function sparsePix(en) {
+  const { r, data } = en, b = E.buf, W = E.W;
+  let n = 0;
+  for (let y = 0, k = 0; y < r.h; y++) for (let x = 0, i = ((y + r.y) * W + r.x) * 4; x < r.w; x++, i += 4, k += 4)
+    if (b[i] !== data[k] || b[i + 1] !== data[k + 1] || b[i + 2] !== data[k + 2]) n++;
+  if (n * 8 > data.length * 0.5) return en;   // 많이 바뀌었으면 그대로가 더 작음
+  const idx = new Uint32Array(n), old = new Uint8Array(n * 4);
+  let t = 0;
+  for (let y = 0, k = 0; y < r.h; y++) for (let x = 0, i = ((y + r.y) * W + r.x) * 4; x < r.w; x++, i += 4, k += 4)
+    if (b[i] !== data[k] || b[i + 1] !== data[k + 1] || b[i + 2] !== data[k + 2]) { idx[t] = i; old.set(data.subarray(k, k + 4), t * 4); t++; }
+  return { kind: 'pixs', r, idx, data: old };
+}
+function pushUndo(en) {
+  if (en.kind === 'pix' && en.data) en = sparsePix(en);
+  E.undo.push(en); E.redo = [];
+  let total = 0; for (const u of E.undo) total += undoSize(u);
+  while (E.undo.length > 1 && (total > UNDO_BUDGET || E.undo.length > 40)) total -= undoSize(E.undo.shift());
+  E.dirty = true; updateButtons();
+}
 function swapEntry(en) {
-  if (en.kind === 'pix') {
+  if (en.kind === 'pixs') {
+    const b = E.buf, d = en.data, idx = en.idx;
+    for (let t = 0, k = 0; t < idx.length; t++, k += 4) {
+      const i = idx[t];
+      for (let c = 0; c < 4; c++) { const v = b[i + c]; b[i + c] = d[k + c]; d[k + c] = v; }
+    }
+    updateBase(en.r); composeRect(en.r.x, en.r.y, en.r.x + en.r.w, en.r.y + en.r.h);
+  } else if (en.kind === 'pix') {
     const cur = getRegion(E.buf, 4, en.r); setRegion(E.buf, 4, en.r, en.data); en.data = cur;
-    updateBase(en.r); if (E.mask) invalidateFG(en.r); composeRect(en.r.x, en.r.y, en.r.x + en.r.w, en.r.y + en.r.h);
-    if (E.mask) scheduleFG();
+    updateBase(en.r); composeRect(en.r.x, en.r.y, en.r.x + en.r.w, en.r.y + en.r.h);
   } else if (en.kind === 'mask') {
     const cur = getRegion(E.mask, 1, en.r); setRegion(E.mask, 1, en.r, en.data); en.data = cur;
-    invalidateFG(en.r); composeRect(en.r.x, en.r.y, en.r.x + en.r.w, en.r.y + en.r.h); scheduleFG();
+    composeRect(en.r.x, en.r.y, en.r.x + en.r.w, en.r.y + en.r.h);
   } else if (en.kind === 'geom') {
     const cur = { W: E.W, H: E.H, buf: E.buf, src: E.src, mask: E.mask };
     setImage(en.state); en.state = cur;
@@ -331,7 +347,7 @@ function swapEntry(en) {
     const cur = E.mask, curBg = E.bg;
     E.mask = en.data; en.data = cur;
     setBg(en.bg, true); en.bg = curBg;
-    E.fg = null; if (E.mask) computeFG(); composeAll();
+    composeAll();
   }
   requestDraw();
 }
@@ -348,7 +364,6 @@ function setBg(mode, silent) {
   E.bg = mode;
   if (!silent) {
     E.dirty = true; updateButtons();
-    if (E.mask && E.fgDirty) computeFG();
     composeAll();
   }
 }
@@ -356,8 +371,7 @@ function ensureMask(fill) {
   if (E.mask) return;
   pushUndo({ kind: 'maskAll', data: null, bg: E.bg });
   E.mask = new Uint8Array(E.W * E.H).fill(fill);
-  E.fg = null;
-  if (E.bg === 'none') setBg(E.lastBg, true);
+  if (E.bg === 'none') setBg('mosaic', true);
   composeAll();
 }
 async function runAI(rect, add) {
@@ -390,10 +404,8 @@ async function runAI(rect, add) {
       else m.set(refined.subarray(ro, ro + region.w), o);
     }
     E.mask = m;
-    if (E.bg === 'none') setBg(E.lastBg, true);
-    busy('가장자리 색 정리 중…');
-    await new Promise(r => setTimeout(r, 20));
-    computeFG(); composeAll();
+    if (E.bg === 'none') setBg('mosaic', true);
+    composeAll();
     ui.toast(rect ? '사각형 안에서 건프라를 찾고 나머지를 모자이크했어요. 잘못된 곳은 브러시로 다듬어 보세요' : '건프라를 찾고 배경을 모자이크했어요. 박스 그림 등이 건프라로 잡혔다면 사각형으로 범위를 좁히거나 🔲 칠하기로 가려 보세요', 4500);
   } catch (e) {
     if (e.message !== 'cancel') { console.error(e); ui.toast('AI 처리 실패: ' + e.message, 6000); }
@@ -407,7 +419,6 @@ function dab(p) {
   if (r.w <= 0 || r.h <= 0) return;
   const st = E.op;
   st.bx0 = Math.min(st.bx0, r.x); st.by0 = Math.min(st.by0, r.y); st.bx1 = Math.max(st.bx1, r.x + r.w); st.by1 = Math.max(st.by1, r.y + r.h);
-  invalidateFG(r);
   composeRect(r.x, r.y, r.x + r.w, r.y + r.h);
 }
 
@@ -432,7 +443,7 @@ function applyLasso(pts, keep) {
     const i = (yy + y0) * E.W + xx + x0;
     if (keep) { if (v > E.mask[i]) E.mask[i] = v; } else { const q = 255 - v; if (q < E.mask[i]) E.mask[i] = q; }
   }
-  invalidateFG(r); composeRect(x0, y0, x1, y1); scheduleFG(); requestDraw();
+  composeRect(x0, y0, x1, y1); requestDraw();
 }
 
 /* ---------- 먼지 자동 제거 ---------- */
@@ -462,7 +473,7 @@ async function runDust(sel, rect, review = false) {
     unbusy();
   }
   if (review) {
-    updateBase(rr); if (E.mask) { invalidateFG(rr); scheduleFG(); }
+    updateBase(rr);
     composeRect(rr.x, rr.y, rr.x + rr.w, rr.y + rr.h);
     const spots = changedSpots(E.buf, E.W, before, rr);
     // 위에서 아래로, 같은 줄은 왼쪽부터
@@ -472,7 +483,7 @@ async function runDust(sel, rect, review = false) {
     return;
   }
   pushUndo({ kind: 'pix', r: rr, data: before });
-  updateBase(rr); if (E.mask) { invalidateFG(rr); scheduleFG(); }
+  updateBase(rr);
   composeRect(rr.x, rr.y, rr.x + rr.w, rr.y + rr.h); requestDraw();
   ui.toast(`먼지를 정리했어요${viaAi ? ' (AI로 채움)' : ''}. 마음에 안 들면 Ctrl+Z`, 2500);
 }
@@ -498,7 +509,7 @@ async function runAiErase(sel, rect) {
   }
   unbusy();
   pushUndo({ kind: 'pix', r: rr, data: before });
-  updateBase(rr); if (E.mask) { invalidateFG(rr); scheduleFG(); }
+  updateBase(rr);
   composeRect(rr.x, rr.y, rr.x + rr.w, rr.y + rr.h); requestDraw();
   learnMiss(before, rr, sel);
   const big = plan.wins.some(w => !w.native);
@@ -767,7 +778,7 @@ async function autoAll() {
   E.lastTiming = `⏱ 건프라 찾기 ${sec(T.t0, T.t1)}초 · 먼지·얼룩 찾기 ${sec(T.t1, T.t2)}초` + (CFG.auto.ai ? ` · AI 채우기 ${aiN}곳 묶음 ${sec(T.t2, T.t3)}초${dev}` : '') + ` · 합계 ${sec(T.t0, T.t3)}초`;
   unbusy();
   if (!E) return;
-  updateBase(full); if (E.mask) { invalidateFG(full); scheduleFG(); }
+  updateBase(full);
   composeAll();
   const spots = changedSpots(E.buf, E.W, all, full);
   // 원 색: 얼룩이 바꾼 픽셀이 많은 덩어리는 얼룩(파랑), 나머지는 먼지(빨강)
@@ -786,7 +797,7 @@ async function autoAll() {
     if (sp) (sp.cands ||= []).push(c);
   }
   for (const sp of spots) if (sp.cands && sp.cands.every(c => c.p < P_KEEP)) { setSpot(E.buf, E.W, all, full, sp, true); sp.keep = true; sp.pre = true; preKept++; }
-  if (preKept) { updateBase(full); if (E.mask) { invalidateFG(full); scheduleFG(); } composeAll(); }
+  if (preKept) { updateBase(full); composeAll(); }
   if (dropped || preKept) how += ` · 학습: ${dropped ? `${dropped}곳은 빼고` : ''}${dropped && preKept ? ', ' : ''}${preKept ? `${preKept}곳은 '그대로 둠'으로 표시(초록 점선, 누르면 지움)` : ''}`;
   startReview({ rr: full, before: all, beforeCv, spots, n: spots.length, noun: nd && ns ? '먼지·얼룩' : nd ? '먼지' : '얼룩', how, timing: E.lastTiming });
 }
@@ -832,7 +843,7 @@ function rvSet(idxs, keep, record = true) {
     x0 = Math.min(x0, sp.bx); y0 = Math.min(y0, sp.by); x1 = Math.max(x1, sp.bx + sp.bw); y1 = Math.max(y1, sp.by + sp.bh);
   }
   const r = { x: x0, y: y0, w: x1 - x0, h: y1 - y0 };
-  updateBase(r); if (E.mask) { invalidateFG(r); scheduleFG(); }
+  updateBase(r);
   composeRect(r.x, r.y, r.x + r.w, r.y + r.h);
   if (record) { R.ops.push({ idxs, keep }); R.redo = []; }
   rvUpdate(); requestDraw();
@@ -881,7 +892,7 @@ function rvAccept() {
 function rvRevert() {
   const R = E?.review; if (!R) return;
   setRegion(E.buf, 4, R.rr, R.before);
-  updateBase(R.rr); if (E.mask) { invalidateFG(R.rr); scheduleFG(); }
+  updateBase(R.rr);
   composeRect(R.rr.x, R.rr.y, R.rr.x + R.rr.w, R.rr.y + R.rr.h);
   endReview();
   ui.toast(`${R.noun} 정리를 되돌렸어요. 사진은 그대로예요`, 2200);
@@ -1005,8 +1016,7 @@ function setImage(st) {
   E.W = st.W; E.H = st.H; E.buf = st.buf; E.src = st.src; E.mask = st.mask; E.mos = null;
   E.base.width = E.W; E.base.height = E.H; E.bctx.putImageData(new ImageData(E.buf, E.W, E.H), 0, 0);
   E.out.width = E.W; E.out.height = E.H;
-  E.cmp = null; E.fg = null; E.geom = null; E.subj = null; E.pvSmall = null;
-  if (E.mask) computeFG();
+  E.cmp = null; E.geom = null; E.subj = null; E.pvSmall = null;
   composeAll();
   if (E.tool === 'crop') { resetGeom(); }
   fit();
@@ -1251,7 +1261,6 @@ const endPointer = () => {
     if (op.bx1 > op.bx0) {
       const r = { x: op.bx0, y: op.by0, w: op.bx1 - op.bx0, h: op.by1 - op.by0 };
       pushUndo({ kind: 'mask', r, data: getRegion(op.snap, 1, r) });
-      scheduleFG();
     }
   }
   requestDraw();
@@ -1352,7 +1361,7 @@ $('#btnAiAll').onclick = () => E && runAI(null, false);
 $('#btnMaskClear').onclick = () => {
   if (!E || !E.mask) return;
   pushUndo({ kind: 'maskAll', data: E.mask, bg: E.bg });
-  E.mask = null; E.fg = null; setBg('none', true); composeAll();
+  E.mask = null; setBg('none', true); composeAll();
 };
 let lutRaf = 0;
 const onEdge = () => {
@@ -1411,13 +1420,12 @@ async function makeResult() {
   busy('보정본 만드는 중…');
   await new Promise(r => setTimeout(r, 30));
   try {
-    if (E.mask && E.bg !== 'none' && E.fgDirty) computeFG();
     const c = document.createElement('canvas'); c.width = E.W; c.height = E.H;
     const cx = c.getContext('2d');
     const BAND = 256;
     for (let y = 0; y < E.H; y += BAND) {
       const ye = Math.min(E.H, y + BAND), id = cx.createImageData(E.W, ye - y);
-      composeInto(id.data, E.W, E.buf, E.mask, E.fg, E.W, 0, y, E.W, ye, E.lut, E.bg, false, E.bg === 'mosaic' ? mosOf() : null);
+      composeInto(id.data, E.W, E.buf, E.mask, E.W, 0, y, E.W, ye, E.lut, E.bg === 'mosaic' ? mosOf() : null, false);
       cx.putImageData(id, 0, y);
     }
     const blob = await new Promise(r => c.toBlob(r, 'image/jpeg', 0.95));
