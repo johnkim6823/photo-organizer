@@ -13,7 +13,12 @@
 <section id="start" class="screen">
   <div class="startCard">
     <h1>📷 건프라 사진 정리 <span class="ver">v{{VERSION}}</span></h1>
-    <p class="lead">사진 폴더를 고르면 폴더별로 <b>게시할 사진에 1, 2, 3 번호</b>를 붙이고, 고르지 않은 사진은 따로 모아 둡니다.<br>먼지 제거·배경(검정/흰색) 보정도 할 수 있어요.</p>
+    <p class="lead">사진 폴더를 고르면 폴더마다 <b>선택된 사진</b>(게시할 사진, 1·2·3 번호) · <b>미선택 사진</b> · <b>원본</b>(보정 전 사진) 세 폴더로 정리해요.<br>먼지·얼룩 제거, 배경(검정/흰색) 보정도 할 수 있어요.</p>
+    <div id="legacyBox" class="block legacyBox" hidden>
+      <div class="blockTitle">📦 예전 방식으로 정리된 폴더가 있어요</div>
+      <div class="note">예전에는 고른 사진을 폴더 바로 아래에, 보정 전 사진을 '보정 전 원본'에 두었어요. 버튼 한 번이면 고른 사진은 <b>선택된 사진</b> 폴더로, '보정 전 원본'은 <b>원본</b> 폴더로 옮겨 새 구조로 맞춰요. 파일 이름·내용은 그대로이고 되돌릴 수 있어요.</div>
+      <div id="legacyList" class="legacyList"></div>
+    </div>
     <div id="recentBox" class="block" hidden>
       <div class="blockTitle">최근 연 폴더</div>
       <div id="recentList" class="chips"></div>
@@ -22,6 +27,7 @@
       <div class="blockTitle">폴더 찾기
         <button id="btnNative" class="small" hidden>윈도우 폴더 선택 창 열기…</button>
       </div>
+      <div class="dropHint">📂 탐색기에서 사진 폴더를 이 창으로 <b>끌어다 놓으면</b> 바로 열려요</div>
       <div id="placeList" class="chips"></div>
       <div class="pathRow"><input id="pathInput" placeholder="폴더 경로를 붙여넣어도 돼요 (예: C:\Users\이름\Desktop\건담 사진)"><button id="btnGoPath">이동</button></div>
       <div class="browser">
@@ -30,6 +36,7 @@
       </div>
       <div class="startActions">
         <span id="curInfo" class="note"></span>
+        <button id="btnSetStart" class="small" title="다음에 켤 때 이 폴더에서 시작">⭐ 시작 폴더로 지정</button>
         <button id="btnOpenHere" class="primary">이 폴더 열기</button>
       </div>
     </div>
@@ -52,6 +59,11 @@
   </header>
   <div class="body">
     <aside id="folders">
+      <div id="legacyBar" class="legacyBar" hidden>
+        <span id="legacyNote" class="note"></span>
+        <div class="row"><button id="btnConvertBar" class="small primary">📦 새 구조로 바꾸기</button>
+        <button id="btnConvertUndoBar" class="small" hidden>↶ 바꾸기 되돌리기</button></div>
+      </div>
       <input id="folderFilter" placeholder="폴더 검색…">
       <div id="folderList"></div>
       <div class="legend"><span class="dot draft"></span>저장 안 한 변경 <span class="dot done"></span>정리됨</div>
@@ -132,8 +144,8 @@
 <div id="igModal" class="overlay" hidden>
   <div class="sheet">
     <button class="close" data-close="igModal">닫기 ✕</button>
-    <h2>📱 인스타그램 미리보기</h2>
-    <div id="igLayout">
+    <h2>📱 인스타그램 미리보기 <span class="seg" id="igView"><button data-v="pc" class="on">💻 PC 화면</button><button data-v="phone">📱 휴대폰</button></span></h2>
+    <div id="igLayout" class="pc">
       <div class="phone">
         <div class="ig-top"><div class="ig-av"><div></div></div>
           <div><div class="ig-user">my_gunpla</div><div class="ig-sub" id="igFolderName"></div></div></div>
@@ -201,8 +213,9 @@
     <h2>💾 저장 — <span id="saveFolderName"></span></h2>
     <div id="saveSummary" class="summary"></div>
     <div class="row names">
-      <label>고르지 않은 사진을 옮길 폴더 <input id="unselDirName"></label>
-      <label>보정 전 원본 보관 폴더 <input id="backupDirName"></label>
+      <label>고른 사진을 모을 폴더 <input id="selDirName"></label>
+      <label>고르지 않은 사진 폴더 <input id="unselDirName"></label>
+      <label>보정한 사진의 원본 폴더 <input id="backupDirName"></label>
     </div>
     <details id="planDetails"><summary>바뀌는 파일 목록 보기</summary>
       <div class="planBox"><table id="planTable"></table></div></details>
@@ -230,6 +243,7 @@
     <span id="edNavPos" class="edNavPos" hidden></span>
     <span id="edState" class="note"></span>
     <span class="spacer"></span>
+    <button id="edHelp" title="도구 설명서 (F1)">❓ 설명서</button>
     <button id="edSplit" title="왼쪽에 보정 전, 오른쪽에 보정 중인 사진 (V 키)">◫ 나란히 보기</button>
     <button id="edCompare" title="누르고 있는 동안 원본 (\ 키)">👁 원본 비교</button>
     <button id="edUndo" title="Ctrl+Z">↶</button>
@@ -243,11 +257,11 @@
       <div class="edGroup">
         <div class="edTitle">도구</div>
         <div class="mainTools" id="mainTools">
+          <button data-top="auto"><span class="ic">🔍</span><span class="lb">자동 찾아 지우기</span><kbd>S</kbd></button>
+          <button data-top="ai"><span class="ic">🪄</span><span class="lb">AI 지우개</span><kbd>A</kbd></button>
           <button data-top="dust"><span class="ic">✨</span><span class="lb">먼지 자동 브러시</span><kbd>D</kbd></button>
-          <button data-top="heal"><span class="ic">🩹</span><span class="lb">먼지 제거</span><kbd>H</kbd></button>
-          <button data-top="stain"><span class="ic">💧</span><span class="lb">얼룩 지우기</span><kbd>S</kbd></button>
           <button data-top="pan"><span class="ic">✋</span><span class="lb">이동</span><kbd>Space</kbd></button>
-          <button data-top="crop"><span class="ic">⛶</span><span class="lb">자르기·회전</span><kbd>C</kbd></button>
+          <button data-top="crop"><span class="ic">⛶</span><span class="lb">자르기·회전·펴기</span><kbd>C</kbd></button>
           <button data-top="bg"><span class="ic">🖼</span><span class="lb">배경 바꾸기</span><kbd>G</kbd></button>
         </div>
       </div>
@@ -255,52 +269,53 @@
       <div class="optPanel" data-opt="dust" hidden>
         <div class="optTitle">✨ 먼지 자동 브러시 설정</div>
         <div class="optBody">
-          <div class="note">먼지가 많은 곳을 <b>브러시로 문지르면</b> 그 안에서 주변보다 튀는 자잘한 점만 골라 지워요.</div>
+          <ul class="tips"><li>먼지 많은 곳을 <b>문지르면</b> 그 안의 자잘한 점만 지움</li></ul>
           <div class="sliders">
             <label><span class="lt">브러시 크기 <b class="val" id="dustBrushVal"></b></span><input type="range" id="dustBrush" min="1" max="100"></label>
             <label><span class="lt">먼지 크기 (이보다 작은 점만) <b class="val" id="dustSizeVal"></b></span><input type="range" id="dustSize" min="2" max="20"></label>
             <label><span class="lt">민감도 <b class="val" id="dustSensVal"></b></span><input type="range" id="dustSens" min="1" max="100"></label>
             <label class="chk"><input type="checkbox" id="dustTexture"> 질감 살리기 (가죽·천 무늬 유지)</label>
           </div>
-          <button id="btnDustAll" class="full">🔍 사진 전체에서 먼지 찾기</button>
-          <div class="note">AI로 배경을 선택해 두었다면 '전체'는 배경 부분에만 적용돼요. 덜 잡히면 민감도를 올리고, 무늬까지 지워지면 내리세요.</div>
+          <label class="chk"><input type="checkbox" id="dustAi"> 찾은 먼지를 AI로 다시 채우기 (추천)</label>
+          <ul class="tips"><li>덜 잡히면 민감도 ↑, 무늬까지 지워지면 ↓</li><li>사진 전체는 <b>🔍 자동 찾아 지우기(S)</b></li></ul>
         </div>
       </div>
 
-      <div class="optPanel" data-opt="heal" hidden>
-        <div class="optTitle">🩹 먼지 제거 설정</div>
+      <div class="optPanel" data-opt="ai" hidden>
+        <div class="optTitle">🪄 AI 지우개 설정</div>
         <div class="optBody">
-          <div class="note">먼지 위를 <b>클릭</b>하면 <b>마우스 원 크기 그대로</b> 그 자리를 지워요. 근처의 비슷한 곳을 가져와 주변 색에 맞춰요. 크기는 아래 슬라이더, <kbd>[</kbd> <kbd>]</kbd> 키, 또는 <b>Shift를 누른 채 끌어서</b> 바꿔요.</div>
+          <ul class="tips"><li>먼지·섬유·흠집 위를 <b>칠하거나 클릭</b></li><li>AI가 패널 라인·모서리를 이어서 채움</li></ul>
           <div class="sliders">
-            <label><span class="lt">원 크기 <b class="val" id="healSizeVal"></b></span><input type="range" id="healSize" min="1" max="100"></label>
+            <label><span class="lt">브러시 크기 <b class="val" id="aiBrushVal"></b></span><input type="range" id="aiBrush" min="1" max="100"></label>
+            <label class="chk"><input type="checkbox" id="aiInstant"> 칠하자마자 지우기 (끄면 여러 곳을 칠한 뒤 한꺼번에)</label>
           </div>
-          <div class="note">가져올 곳은 <b>초점(선명도)이 비슷한 곳</b>에서 골라요. 더 선명한 곳에서 가져오면 흐림을 맞춰서 붙여요.</div>
-          <div class="note">지운 뒤 나오는 <b>노란 점선 원</b>은 가져온 곳이에요. 결과가 어색하면 그 <b>가운데 손잡이(✚)</b>를 끌어 다른 곳에서 가져오세요.</div>
-          <button id="btnHealUndo" class="full">방금 지운 것 취소 (Delete)</button>
+          <div id="aiPendRow" hidden>
+            <div class="note" id="aiPendInfo"></div>
+            <div class="row"><button id="aiRun" class="small primary">🪄 칠한 곳 지우기 (Enter)</button><button id="aiClear" class="small">칠한 것 비우기</button></div>
+          </div>
+          <ul class="tips"><li>먼지보다 <b>조금 넉넉히</b> 칠하기</li><li>칠한 곳 밖은 안 바뀜 · 아주 넓게 칠하면 조금 흐림</li></ul>
         </div>
       </div>
 
-      <div class="optPanel" data-opt="stain" hidden>
-        <div class="optTitle">💧 얼룩 지우기 설정</div>
+      <div class="optPanel" data-opt="auto" hidden>
+        <div class="optTitle">🔍 자동 찾아 지우기 설정</div>
         <div class="optBody">
-          <div class="note">바닥의 <b>물 얼룩·번진 자국</b>을 지워요. 바닥 질감은 그 자리 것을 그대로 두고, 얼룩 밝기만 주변에 맞춰요.</div>
-          <button id="btnStainAuto" class="full">🤖 AI로 얼룩 자동 찾기</button>
+          <ul class="tips"><li>사진 전체의 <b>먼지</b>·<b>얼룩</b>을 찾아 <b>AI로</b> 채움</li><li>결과 확인 후 남길 곳은 <b>네모 드래그</b></li></ul>
+          <button id="btnAutoAll" class="full primary">🔍 자동으로 찾아서 지우기</button>
           <div class="sliders">
-            <label><span class="lt">자동 찾기 민감도 <b class="val" id="stainSensVal"></b></span><input type="range" id="stainSens" min="1" max="100"></label>
-            <label class="chk"><input type="checkbox" id="stainFloor"> 바닥에서만 찾기 (박스 그림·건프라 몸 제외)</label>
+            <label class="chk"><input type="checkbox" id="autoDust"> 먼지 찾기 (건프라 위 포함)</label>
+            <label><span class="lt">먼지 크기 (이보다 작은 점) <b class="val" id="autoDustSizeVal"></b></span><input type="range" id="autoDustSize" min="2" max="20"></label>
+            <label><span class="lt">먼지 민감도 <b class="val" id="autoDustSensVal"></b></span><input type="range" id="autoDustSens" min="1" max="100"></label>
           </div>
-          <div class="note">AI가 건프라를 찾아 빼고, 사진 아래쪽 <b>바닥</b>에서 얼룩을 찾아요. 건프라에 붙은 그림자는 건드리지 않아요. 결과는 <b>기존 | 수정본</b>으로 보여 주니, 남기고 싶은 곳은 <b>네모로 드래그</b>하세요.</div>
-          <div class="optSep"></div>
-          <div class="note"><b>직접 칠하기:</b> 사진 위 얼룩을 브러시로 칠하면 그 안만 지워요. 얼룩 둘레의 깨끗한 바닥까지 조금 넉넉히 칠하면 더 잘 지워져요.</div>
           <div class="sliders">
-            <label><span class="lt">브러시 크기 <b class="val" id="stainBrushVal"></b></span><input type="range" id="stainBrush" min="1" max="100"></label>
-            <label><span class="lt">얼룩 크기 (이 정도까지 펴요) <b class="val" id="stainScaleVal"></b></span><input type="range" id="stainScale" min="1" max="100"></label>
-            <label><span class="lt">세기 <b class="val" id="stainStrVal"></b></span><input type="range" id="stainStr" min="10" max="100"></label>
+            <label class="chk"><input type="checkbox" id="autoStain"> 얼룩·자국 찾기 (건프라는 빼고)</label>
+            <label><span class="lt">얼룩 크기 (이 정도까지) <b class="val" id="stainScaleVal"></b></span><input type="range" id="stainScale" min="1" max="100"></label>
+            <label><span class="lt">얼룩 민감도 <b class="val" id="stainSensVal"></b></span><input type="range" id="stainSens" min="1" max="100"></label>
+            <div class="seg full" id="stainMode"><button data-v="dark">어두운 얼룩</button><button data-v="both">둘 다</button><button data-v="light">밝은 얼룩</button></div>
           </div>
-          <div class="lt" style="margin-top:6px">지울 얼룩</div>
-          <div class="seg full" id="stainMode"><button data-v="dark">어두운 얼룩</button><button data-v="both">둘 다</button><button data-v="light">밝은 얼룩</button></div>
-          <label class="chk"><input type="checkbox" id="stainTex"> 질감 세기를 주변 초점에 맞추기 (추천)</label>
-          <div class="note">얼룩 크기·세기·지울 얼룩·질감 설정은 자동 찾기에도 똑같이 쓰여요. 건프라·박스처럼 확 다른 곳은 건너뛰지만, 넓고 옅은 그림자는 같이 옅어질 수 있어요.</div>
+          <label class="chk"><input type="checkbox" id="autoNoBox"> 박스 그림·배경 그림은 빼고 찾기 (건프라·바닥만, 추천)</label>
+          <label class="chk"><input type="checkbox" id="autoAi"> 찾은 곳을 AI로 채우기 (추천 — 끄면 예전 방식)</label>
+          <ul class="tips"><li>원 색: <b class="cRed">빨강</b> = 먼지, <b class="cBlue">파랑</b> = 얼룩·자국</li><li>크기·민감도를 움직이면 사진 가운데에 <b>크기 원</b>이 보여요</li><li>오래 걸리면 <b>멈추기</b> → 남은 곳은 예전 방식</li></ul>
         </div>
       </div>
 
@@ -325,6 +340,13 @@
           </div>
           <div class="row"><button id="cropReset" class="small">초기화</button><button id="cropApply" class="primary small">자르기 적용 (Enter)</button></div>
           <div class="note">모서리를 끌면 크기, 안쪽을 끌면 위치가 바뀌어요. 수평은 기울어진 선이 격자와 나란해지게 맞추세요.</div>
+          <div class="optSep"></div>
+          <div class="lt"><b>📐 반듯하게 펴기</b> (비스듬히 찍혀 사다리꼴로 보이는 박스·설명서)</div>
+          <div class="row"><button id="perspAi" class="small primary">🤖 AI로 모서리 찾기</button><button id="perspManual" class="small">직접 맞추기</button></div>
+          <div id="perspRow" hidden>
+            <div class="note">분홍 점 4개를 박스의 <b>네 모서리</b>에 끌어 맞추세요. 박스가 사진 밖으로 나갔으면 사진 가장자리에 두면 돼요.</div>
+            <div class="row"><button id="perspApply" class="small primary">📐 펴기 적용 (Enter)</button><button id="perspCancel" class="small">그만두기</button></div>
+          </div>
         </div>
       </div>
 
@@ -369,8 +391,9 @@
       <button id="edPrev" class="edNav prev" title="이전 사진 (PageUp) — 보정한 내용은 적용하고 넘어가요"><span class="ar">‹</span><span class="tx">이전 사진</span></button>
       <button id="edNext" class="edNav next" title="다음 사진 (PageDown) — 보정한 내용은 적용하고 넘어가요"><span class="ar">›</span><span class="tx">다음 사진</span></button>
       <div id="dustReview" class="reviewBar" hidden>
-        <div class="rvInfo">🔍 <span id="rvNoun">먼지</span> <b id="rvCount">0</b>곳을 지웠어요<span id="rvKept" class="rvKeptTxt"></span>. <span class="rvRed">빨간 원</span> = 지운 곳, <span class="rvGreen">초록 점선</span> = 그대로 둘 곳.<br>
+        <div class="rvInfo">🔍 <span id="rvNoun">먼지</span> <b id="rvCount">0</b>곳을 지웠어요<span id="rvHow"></span><span id="rvKept" class="rvKeptTxt"></span>. <span class="rvRed">빨간 원</span> = 먼지<span id="rvBlueTxt">, <span class="rvBlue">파란 원</span> = 얼룩·자국</span>, <span class="rvGreen">초록 점선</span> = 그대로 둘 곳.<br>
           남기고 싶은 곳은 <b>네모로 드래그</b>(또는 원 클릭)하면 원래대로 돌아가요. <b>Shift+드래그</b>는 다시 지우기, 이동은 <b>오른쪽 버튼 드래그</b>·<b>휠</b>.</div>
+        <div id="rvTime" class="rvTime" hidden></div>
         <div class="rvRow">
           <div class="rvNav">
             <button id="rvPrev" title="← 키">◀ 이전 곳</button><span id="rvPos" class="rvPos">전체</span><button id="rvNext" title="→ 키">다음 곳 ▶</button>
@@ -383,7 +406,52 @@
           </div>
         </div>
       </div>
-      <div id="edBusy" class="busy" hidden><div class="spin"></div><div id="edBusyMsg">처리 중…</div><div class="progress" id="edBusyProg" hidden><div></div></div></div>
+      <div id="edBusy" class="busy" hidden><div class="spin"></div><div id="edBusyMsg">처리 중…</div><div class="progress" id="edBusyProg" hidden><div></div></div><button id="edBusyStop" class="small" hidden>멈추기 (남은 곳은 예전 방식)</button></div>
+    </div>
+  </div>
+</div>
+
+<div id="dropOverlay" hidden><div>📂 여기에 폴더를 놓으면 열어요</div></div>
+
+<!-- 보정 도구 설명서 -->
+<div id="helpModal" class="overlay" hidden>
+  <div class="sheet helpSheet">
+    <button class="close" data-close="helpModal">닫기 ✕</button>
+    <h2>❓ 보정 도구 설명서</h2>
+    <div class="helpGrid">
+      <section><h3>🔍 자동 찾아 지우기 <kbd>S</kbd></h3><ul>
+        <li><b>자동으로 찾아서 지우기</b> → 먼지·얼룩을 찾고 AI로 채운 뒤 검토 화면</li>
+        <li>원 색: <b class="cRed">빨강</b> 먼지 · <b class="cBlue">파랑</b> 얼룩·자국 · <b class="cGreen">초록 점선</b> 그대로 둘 곳</li>
+        <li><b>먼지 크기</b>: 이보다 작은 점만 찾음 (슬라이더를 움직이면 사진에 크기 원 표시)</li>
+        <li><b>민감도</b>: 높을수록 옅은 것까지 찾음 (너무 높으면 무늬까지 잡힘)</li>
+        <li><b>박스 그림 빼고 찾기</b>(기본): 건프라와 바닥·매트에서만 찾음 → 그림이 안 망가지고 더 빠름</li>
+        <li><b>얼룩</b>: 건프라 위는 안 찾음 (바닥 자국용)</li>
+        <li>검토 화면 위 <b>⏱</b> = 단계별 걸린 시간</li>
+        <li>검토: <b>네모 드래그</b> = 원래대로, <b>Shift+드래그</b> = 다시 지우기, 원 클릭 = 하나씩</li>
+        <li><b>Enter</b> 반영 · <b>Esc</b> 되돌리기 · ← → 다음 곳</li>
+        <li>오래 걸리면 <b>멈추기</b> → 남은 곳은 예전 방식으로 고친 채로</li></ul></section>
+      <section><h3>🪄 AI 지우개 <kbd>A</kbd></h3><ul>
+        <li>먼지·섬유·흠집 위를 <b>칠하거나 클릭</b> → AI(LaMa)가 주변 모양을 이어서 채움</li>
+        <li>먼지보다 <b>조금 넉넉히</b> 칠하기 · 칠한 곳 밖은 안 바뀜</li>
+        <li>브러시 크기: <kbd>[</kbd> <kbd>]</kbd> 또는 슬라이더</li>
+        <li>'칠하자마자 지우기'를 끄면 여러 곳 칠한 뒤 <b>Enter</b>로 한 번에</li>
+        <li>아주 넓게 칠하면 조금 흐림 → 작게 나눠 칠하기</li></ul></section>
+      <section><h3>✨ 먼지 자동 브러시 <kbd>D</kbd></h3><ul>
+        <li>먼지 많은 곳을 <b>문지르면</b> 그 안의 자잘한 점만 골라 지움</li>
+        <li>'AI로 다시 채우기'(추천): 찾은 점을 AI로 채움</li>
+        <li>질감 살리기: 가죽·천 무늬 유지</li></ul></section>
+      <section><h3>⛶ 자르기·회전·펴기 <kbd>C</kbd></h3><ul>
+        <li>모서리 끌기 = 크기, 안쪽 끌기 = 위치, 비율 고르기(4:5 인스타 등)</li>
+        <li>90° 회전 · 수평 맞추기 슬라이더</li>
+        <li><b>📐 반듯하게 펴기</b>: AI로 모서리 찾기 → 분홍 점 4개 맞추기 → <b>Enter</b></li></ul></section>
+      <section><h3>🖼 배경 바꾸기 <kbd>G</kbd></h3><ul>
+        <li>AI로 건프라만 남기고 배경을 검정/흰색으로</li>
+        <li>범위 AI <kbd>R</kbd> · 남기기 <kbd>B</kbd> · 지우기 <kbd>E</kbd> · 올가미 <kbd>L</kbd>/<kbd>K</kbd></li></ul></section>
+      <section><h3>⌨️ 공통</h3><ul>
+        <li>되돌리기 <kbd>Ctrl</kbd>+<kbd>Z</kbd> · 다시 하기 <kbd>Ctrl</kbd>+<kbd>Y</kbd></li>
+        <li>나란히 보기 <kbd>V</kbd> · 원본 비교 <kbd>\</kbd>(누르는 동안)</li>
+        <li>이전/다음 사진 <kbd>PageUp</kbd>/<kbd>PageDown</kbd> (보정은 적용하고 넘어감)</li>
+        <li>화면 맞춤 <kbd>F</kbd> · 100% <kbd>1</kbd> · 이동 <kbd>Space</kbd>+끌기 · 휠 확대</li></ul></section>
     </div>
   </div>
 </div>

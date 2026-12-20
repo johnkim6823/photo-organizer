@@ -83,6 +83,10 @@ func (s *Server) apiInit(w http.ResponseWriter, r *http.Request) {
 			places = append(places, place{name, p})
 		}
 	}
+	s.mu.Lock()
+	sd := s.settings.StartDir
+	s.mu.Unlock()
+	add("⭐ 시작 폴더", sd)
 	add("바탕화면", filepath.Join(home, "Desktop"))
 	add("바탕화면 (OneDrive)", filepath.Join(home, "OneDrive", "Desktop"))
 	add("바탕화면 (OneDrive)", filepath.Join(home, "OneDrive", "바탕 화면"))
@@ -104,8 +108,15 @@ func (s *Server) apiInit(w http.ResponseWriter, r *http.Request) {
 			recent = append(recent, p)
 		}
 	}
+	// 처음 화면: 지정한 시작 폴더 → 없으면 가장 최근에 연 폴더 → 그것도 없으면 바탕화면
+	start := ""
+	if st.StartDir != "" && dirExists(st.StartDir) {
+		start = st.StartDir
+	} else if len(recent) > 0 {
+		start = recent[0]
+	}
 	writeJSON(w, map[string]any{
-		"version": appVersion, "os": runtime.GOOS, "places": places, "recent": recent,
+		"version": appVersion, "os": runtime.GOOS, "places": places, "recent": recent, "start": start,
 		"settings": st, "nativePicker": nativePickerAvailable(),
 	})
 }
@@ -195,25 +206,33 @@ type folderOut struct {
 	IsRoot     bool   `json:"isRoot"`
 	Draft      bool   `json:"draft"`
 	Edits      int    `json:"edits"`
+	Legacy     bool   `json:"legacy"` // 예전 구조(고른 사진이 폴더 바로 아래 / '보정 전 원본')
 }
 
-func (s *Server) isSpecialDir(name string) bool {
-	s.mu.Lock()
-	st := s.settings
-	s.mu.Unlock()
-	return strings.HasPrefix(name, "인스타 업로드") || strings.HasPrefix(name, "_") || strings.HasPrefix(name, ".") || strings.HasPrefix(name, "$") ||
-		strings.EqualFold(name, st.UnselectedDir) || strings.EqualFold(name, st.BackupDir)
+// 사진 폴더 목록에서 뺄 폴더: 내보내기·숨김 폴더와 정리용 폴더(선택된 사진·미선택 사진·원본 등)
+func (s *Server) isSpecialDir(name string, extra ...dirNames) bool {
+	if strings.HasPrefix(name, "인스타 업로드") || strings.HasPrefix(name, "_") || strings.HasPrefix(name, ".") || strings.HasPrefix(name, "$") ||
+		strings.EqualFold(name, oldBkDir) {
+		return true
+	}
+	for _, n := range append(extra, s.defaultNames()) {
+		if strings.EqualFold(name, n.Sel) || strings.EqualFold(name, n.Und) || strings.EqualFold(name, n.Bk) {
+			return true
+		}
+	}
+	return false
 }
 
 func (s *Server) folderInfo(p string, isRoot bool) folderOut {
 	s.mu.Lock()
-	und := s.settings.UnselectedDir
 	_, hasDraft := s.drafts[normKey(p)]
 	s.mu.Unlock()
+	lay := s.layoutOf(p)
 	f := folderOut{Name: filepath.Base(p), Path: p, IsRoot: isRoot, Draft: hasDraft}
-	f.Count = countImages(p)
-	f.Unselected = countImages(filepath.Join(p, und))
-	f.Processed = fileExists(filepath.Join(p, logName)) || dirExists(filepath.Join(p, und))
+	f.Count = countImages(p) + countImages(filepath.Join(p, lay.Sel))
+	f.Unselected = countImages(filepath.Join(p, lay.Und))
+	f.Processed = lay.Processed
+	f.Legacy = lay.Legacy
 	f.Edits = s.edits.CountUnder(p)
 	return f
 }
@@ -240,12 +259,13 @@ func (s *Server) apiScan(w http.ResponseWriter, r *http.Request) {
 	if fi := s.folderInfo(root, true); fi.Count+fi.Unselected > 0 {
 		out = append(out, fi)
 	}
+	skip := s.layoutOf(root).dirNames // 연 폴더 자체가 사진 폴더라면 그 안의 정리용 폴더는 따로 보이지 않게
 	ents, _ := os.ReadDir(root)
 	var wg sync.WaitGroup
 	var mu sync.Mutex
 	sem := make(chan struct{}, 8)
 	for _, e := range ents {
-		if !e.IsDir() || s.isSpecialDir(e.Name()) {
+		if !e.IsDir() || s.isSpecialDir(e.Name(), skip) {
 			continue
 		}
 		p := filepath.Join(root, e.Name())
@@ -279,7 +299,8 @@ type itemOut struct {
 	Name   string `json:"name"`
 	Size   int64  `json:"size"`
 	Mtime  int64  `json:"mtime"`
-	InSub  bool   `json:"inSub"`
+	InSub  bool   `json:"inSub"` // 미선택 사진 폴더에 있음
+	InSel  bool   `json:"inSel"` // 지금 '고른 사진'으로 정리돼 있음 (선택된 사진 폴더, 예전 구조면 폴더 바로 아래)
 	Date   string `json:"date"`
 	W      int    `json:"w"`
 	H      int    `json:"h"`
@@ -293,23 +314,29 @@ func (s *Server) apiFolder(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.mu.Lock()
-	und := s.settings.UnselectedDir
 	draft := append([]string(nil), s.drafts[normKey(p)]...)
 	s.mu.Unlock()
+	lay := s.layoutOf(p)
 
 	type src struct {
-		dir   string
-		inSub bool
+		dir          string
+		inSub, inSel bool
+	}
+	// 새 구조: 선택된 사진 폴더 = 고른 사진, 폴더 바로 아래 = 아직 정리 안 한 새 사진
+	// 예전 구조(저장했지만 선택된 사진 폴더가 없음): 폴더 바로 아래의 001_부터 이어지는 번호 = 고른 사진
+	srcs := []src{{dir: p}, {dir: filepath.Join(p, lay.Und), inSub: true}}
+	if lay.New {
+		srcs = append(srcs, src{dir: filepath.Join(p, lay.Sel), inSel: true})
 	}
 	var items []itemOut
-	for _, sd := range []src{{p, false}, {filepath.Join(p, und), true}} {
+	for _, sd := range srcs {
 		for _, e := range listImages(sd.dir) {
 			fp := filepath.Join(sd.dir, e.Name())
 			fi, err := e.Info()
 			if err != nil {
 				continue
 			}
-			it := itemOut{Path: fp, Name: e.Name(), Size: fi.Size(), Mtime: fi.ModTime().UnixMilli(), InSub: sd.inSub}
+			it := itemOut{Path: fp, Name: e.Name(), Size: fi.Size(), Mtime: fi.ModTime().UnixMilli(), InSub: sd.inSub, InSel: sd.inSel || sd.dir == p && lay.OldSel[e.Name()]}
 			items = append(items, it)
 		}
 	}
@@ -333,10 +360,9 @@ func (s *Server) apiFolder(w http.ResponseWriter, r *http.Request) {
 		}(i)
 	}
 	wg.Wait()
-	processed := fileExists(filepath.Join(p, logName)) || dirExists(filepath.Join(p, und))
 	writeJSON(w, map[string]any{
-		"path": p, "items": items, "processed": processed, "draft": draft,
-		"hasLog": fileExists(filepath.Join(p, logName)), "unselectedDir": und,
+		"path": p, "items": items, "processed": lay.Processed, "draft": draft, "hasLog": lay.HasLog,
+		"lastKind": lay.LastKind, "legacy": lay.Legacy, "dirs": lay.dirNames, "unselectedDir": lay.Und,
 	})
 }
 
@@ -470,32 +496,40 @@ func (s *Server) apiSettings(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "잘못된 요청")
 		return
 	}
-	u, b := cleanDirName(req.UnselectedDir), cleanDirName(req.BackupDir)
-	if u == "" || b == "" || strings.EqualFold(u, b) {
-		writeErr(w, 400, "폴더 이름을 확인해 주세요")
+	n := dirNames{Sel: cleanDirName(req.SelectedDir), Und: cleanDirName(req.UnselectedDir), Bk: cleanDirName(req.BackupDir)}
+	if err := checkNames(n); err != nil {
+		writeErr(w, 400, err.Error())
 		return
 	}
 	s.mu.Lock()
-	s.settings.UnselectedDir, s.settings.BackupDir = u, b
+	s.settings.SelectedDir, s.settings.UnselectedDir, s.settings.BackupDir = n.Sel, n.Und, n.Bk
 	st := s.settings
 	s.mu.Unlock()
 	s.saveSettings()
 	writeJSON(w, map[string]any{"ok": true, "settings": st})
 }
 
-/* ---------- 배경 AI 모델 ---------- */
+/* ---------- AI 모델 (배경 분리 isnet · AI 지우개 lama) ---------- */
+
+func (s *Server) modelOf(r *http.Request) *ModelMgr {
+	if m, ok := s.models[r.URL.Query().Get("name")]; ok {
+		return m
+	}
+	return s.models["isnet"]
+}
 
 func (s *Server) apiModel(w http.ResponseWriter, r *http.Request) {
-	writeJSON(w, s.model.State())
+	writeJSON(w, s.modelOf(r).State())
 }
 
 func (s *Server) apiModelDownload(w http.ResponseWriter, r *http.Request) {
-	s.model.Start()
-	writeJSON(w, s.model.State())
+	m := s.modelOf(r)
+	m.Start()
+	writeJSON(w, m.State())
 }
 
 func (s *Server) apiModelFile(w http.ResponseWriter, r *http.Request) {
-	p := s.model.Path()
+	p := s.modelOf(r).Path()
 	f, err := os.Open(p)
 	if err != nil {
 		writeErr(w, 404, "모델이 아직 없어요")

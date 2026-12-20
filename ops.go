@@ -44,11 +44,15 @@ type EditRec struct {
 type SaveLog struct {
 	App         string    `json:"app"`
 	Version     int       `json:"version"`
+	Kind        string    `json:"kind,omitempty"` // "save" | "convert"(예전 구조 → 새 구조). 비어 있으면 예전 버전의 저장
 	Time        string    `json:"time"`
 	Folder      string    `json:"folder"`
+	Dirs        *dirNames `json:"dirs,omitempty"`      // 이 기록 이후 폴더가 쓰는 폴더 이름
+	PrevNames   *dirNames `json:"prevNames,omitempty"` // 저장하면서 설정의 폴더 이름이 바뀌었다면 바뀌기 전 이름 (되돌릴 때 설정도 되돌림)
 	Moves       []MoveRec `json:"moves"`
 	Edits       []EditRec `json:"edits"`
 	CreatedDirs []string  `json:"createdDirs"`
+	RemovedDirs []string  `json:"removedDirs,omitempty"` // 비어서 지운 예전 폴더 (되돌릴 때 다시 만듦)
 	Done        bool      `json:"done"`
 }
 
@@ -56,6 +60,7 @@ type saveReq struct {
 	Folder        string   `json:"folder"`
 	Selected      []string `json:"selected"`
 	Unselected    []string `json:"unselected"`
+	SelectedDir   string   `json:"selectedDir"`
 	UnselectedDir string   `json:"unselectedDir"`
 	BackupDir     string   `json:"backupDir"`
 	DryRun        bool     `json:"dryRun"`
@@ -64,7 +69,7 @@ type saveReq struct {
 type planOp struct {
 	From, To string
 	tmp      string
-	kind     string // "sel" | "unsel"
+	kind     string // "sel" | "unsel" | "orig"(예전 원본 폴더 → 원본)
 }
 
 func (s *Server) apiSave(w http.ResponseWriter, r *http.Request) {
@@ -91,23 +96,26 @@ func (s *Server) doSave(req saveReq) (map[string]any, error) {
 	if !s.inRoot(folder) || !dirExists(folder) {
 		return nil, errors.New("폴더 경로가 올바르지 않아요")
 	}
-	s.mu.Lock()
-	und, bkd := s.settings.UnselectedDir, s.settings.BackupDir
-	s.mu.Unlock()
+	lay := s.layoutOf(folder)
+	nm := lay.dirNames
+	if n := cleanDirName(req.SelectedDir); n != "" {
+		nm.Sel = n
+	}
 	if n := cleanDirName(req.UnselectedDir); n != "" {
-		und = n
+		nm.Und = n
 	}
 	if n := cleanDirName(req.BackupDir); n != "" {
-		bkd = n
+		nm.Bk = n
 	}
-	if strings.EqualFold(und, bkd) {
-		return nil, errors.New("미선택 폴더와 원본 보관 폴더 이름이 같아요")
+	if err := checkNames(nm); err != nil {
+		return nil, err
 	}
 	if len(req.Selected) == 0 {
 		return nil, errors.New("게시할 사진을 한 장 이상 골라 주세요")
 	}
-	unDir := filepath.Join(folder, und)
-	bkDir := filepath.Join(folder, bkd)
+	selDir := filepath.Join(folder, nm.Sel)
+	unDir := filepath.Join(folder, nm.Und)
+	bkDir := filepath.Join(folder, nm.Bk)
 
 	// 입력 검증: 폴더 본체 또는 바로 아래 하위 폴더의 실제 파일이어야 함
 	seen := map[string]bool{}
@@ -143,7 +151,7 @@ func (s *Server) doSave(req saveReq) (map[string]any, error) {
 		unsel = append(unsel, q)
 	}
 
-	// 계획 세우기
+	// 계획 세우기: 고른 사진 → 선택된 사진/001_…, 나머지 → 미선택 사진, 예전 원본 폴더 → 원본
 	pad := len(strconv.Itoa(len(sel)))
 	if pad < 3 {
 		pad = 3
@@ -151,15 +159,11 @@ func (s *Server) doSave(req saveReq) (map[string]any, error) {
 	var ops []planOp
 	finalOf := map[string]string{} // 원래 경로 -> 최종 경로
 	for i, p := range sel {
-		to := filepath.Join(folder, fmt.Sprintf("%0*d_%s", pad, i+1, stripNum(filepath.Base(p))))
+		to := filepath.Join(selDir, fmt.Sprintf("%0*d_%s", pad, i+1, stripNum(filepath.Base(p))))
 		finalOf[normKey(p)] = to
 		if p != to {
 			ops = append(ops, planOp{From: p, To: to, kind: "sel"})
 		}
-	}
-	sources := map[string]bool{}
-	for _, op := range ops {
-		sources[normKey(op.From)] = true
 	}
 	var unOps []planOp
 	for _, p := range unsel {
@@ -169,8 +173,20 @@ func (s *Server) doSave(req saveReq) (map[string]any, error) {
 		}
 		unOps = append(unOps, planOp{From: p, To: filepath.Join(unDir, filepath.Base(p)), kind: "unsel"})
 	}
-	for _, op := range unOps {
-		sources[normKey(op.From)] = true
+	var bkOps []planOp
+	oldBks := oldBackupDirs(folder, []string{oldBkDir, lay.Bk}, nm)
+	for _, old := range oldBks {
+		for _, e := range listImages(old) {
+			if from := filepath.Join(old, e.Name()); !seen[normKey(from)] {
+				bkOps = append(bkOps, planOp{From: from, To: filepath.Join(bkDir, e.Name()), kind: "orig"})
+			}
+		}
+	}
+	sources := map[string]bool{}
+	for _, g := range [][]planOp{ops, unOps, bkOps} {
+		for _, op := range g {
+			sources[normKey(op.From)] = true
+		}
 	}
 	targets := map[string]bool{}
 	occupied := func(q string) bool {
@@ -195,7 +211,11 @@ func (s *Server) doSave(req saveReq) (map[string]any, error) {
 		targets[normKey(unOps[i].To)] = true
 		finalOf[normKey(unOps[i].From)] = unOps[i].To
 	}
-	ops = append(ops, unOps...)
+	for i := range bkOps {
+		bkOps[i].To = uniquePath(bkOps[i].To, occupied)
+		targets[normKey(bkOps[i].To)] = true
+	}
+	ops = append(append(ops, unOps...), bkOps...)
 
 	// 보정본 적용 대상
 	type editJob struct{ key, final string }
@@ -206,9 +226,14 @@ func (s *Server) doSave(req saveReq) (map[string]any, error) {
 		}
 	}
 
+	var oldBkNames []string
+	for _, d := range oldBks {
+		oldBkNames = append(oldBkNames, filepath.Base(d))
+	}
 	summary := map[string]any{
-		"renamed": countKind(ops, "sel"), "moved": countKind(ops, "unsel"), "edited": len(editJobs),
-		"selected": len(sel), "unselected": len(unsel), "unselectedDir": unDir, "backupDir": bkDir,
+		"renamed": countKind(ops, "sel"), "moved": len(unOps), "origMoved": len(bkOps), "edited": len(editJobs),
+		"selected": len(sel), "unselected": len(unsel),
+		"selectedDir": selDir, "unselectedDir": unDir, "backupDir": bkDir, "oldBackupDirs": oldBkNames,
 	}
 	if req.DryRun {
 		var plan []map[string]string
@@ -219,55 +244,43 @@ func (s *Server) doSave(req saveReq) (map[string]any, error) {
 		return summary, nil
 	}
 
+	// 새로 만들 폴더 (2단계 전에 만들고, 실패하면 지움)
+	var mkdirs []string
+	if countKind(ops, "sel") > 0 && !dirExists(selDir) {
+		mkdirs = append(mkdirs, selDir)
+	}
+	if len(unOps) > 0 && !dirExists(unDir) {
+		mkdirs = append(mkdirs, unDir)
+	}
+	if len(bkOps) > 0 && !dirExists(bkDir) {
+		mkdirs = append(mkdirs, bkDir)
+	}
+
 	// 실행 기록을 먼저 남김 (중간에 멈춰도 되돌릴 수 있게)
 	logPath := filepath.Join(folder, logName)
-	lg := SaveLog{App: appID, Version: 2, Time: time.Now().Format(time.RFC3339), Folder: folder}
+	names := nm
+	lg := SaveLog{App: appID, Version: 3, Kind: "save", Time: time.Now().Format(time.RFC3339), Folder: folder, Dirs: &names}
+	if prev := s.defaultNames(); prev != nm {
+		lg.PrevNames = &prev
+	}
 	for _, op := range ops {
 		lg.Moves = append(lg.Moves, MoveRec{From: op.From, To: op.To})
 	}
-	if len(unOps) > 0 && !dirExists(unDir) {
-		lg.CreatedDirs = append(lg.CreatedDirs, unDir)
-	}
-	if len(editJobs) > 0 && !dirExists(bkDir) {
+	lg.CreatedDirs = append(lg.CreatedDirs, mkdirs...)
+	if len(editJobs) > 0 && len(bkOps) == 0 && !dirExists(bkDir) {
 		lg.CreatedDirs = append(lg.CreatedDirs, bkDir)
 	}
 	hist := readLogs(logPath)
 	if err := writeLogs(logPath, append(hist, lg)); err != nil {
 		return nil, fmt.Errorf("기록 파일을 쓸 수 없어요: %v", err)
 	}
-	undoLog := func() { _ = writeLogs(logPath, hist) } // 실패하면 이번 기록만 빼고 이전 기록은 유지
-
-	// 1단계: 임시 이름으로
-	tag := strconv.FormatInt(time.Now().UnixNano(), 36)
-	done1 := 0
-	for i := range ops {
-		ops[i].tmp = filepath.Join(filepath.Dir(ops[i].From), fmt.Sprintf(".~gpt_%s_%d.tmp", tag, i))
-		if err := os.Rename(ops[i].From, ops[i].tmp); err != nil {
-			rollback(ops, done1, 0)
-			undoLog()
-			return nil, fmt.Errorf("이름을 바꾸지 못했어요 (%s): %v — 다른 프로그램에서 열려 있지 않은지 확인해 주세요", filepath.Base(ops[i].From), err)
-		}
-		done1++
-	}
-	if len(unOps) > 0 {
-		if err := os.MkdirAll(unDir, 0o755); err != nil {
-			rollback(ops, done1, 0)
-			undoLog()
-			return nil, fmt.Errorf("'%s' 폴더를 만들지 못했어요: %v", und, err)
-		}
-	}
-	// 2단계: 최종 이름으로
-	done2 := 0
-	for i := range ops {
-		if err := os.Rename(ops[i].tmp, ops[i].To); err != nil {
-			rollback(ops, done1, done2)
-			undoLog()
-			return nil, fmt.Errorf("이름을 바꾸지 못했어요 (%s): %v", filepath.Base(ops[i].To), err)
-		}
-		done2++
+	// 1·2단계: 임시 이름 → 최종 이름 (실패하면 모두 원래대로, 이번 기록만 빼고 이전 기록은 유지)
+	if err := runOps(ops, mkdirs); err != nil {
+		_ = writeLogs(logPath, hist)
+		return nil, err
 	}
 
-	// 3단계: 보정본 저장 (원본은 보관 폴더로)
+	// 3단계: 보정본 저장 (원본은 원본 폴더로)
 	var editErrs []string
 	for _, j := range editJobs {
 		e, ok := s.edits.Get(j.key)
@@ -284,12 +297,20 @@ func (s *Server) doSave(req saveReq) (map[string]any, error) {
 		lg.Edits = append(lg.Edits, rec)
 		s.edits.Remove(j.key)
 	}
+	// 이름을 바꿔 저장했거나 예전 구조였다면, 비게 된 예전 폴더 정리
+	var stale []string
+	for _, n := range []string{lay.Sel, lay.Und, lay.Bk, oldBkDir} {
+		if n != "" && !strings.EqualFold(n, nm.Sel) && !strings.EqualFold(n, nm.Und) && !strings.EqualFold(n, nm.Bk) {
+			stale = append(stale, filepath.Join(folder, n))
+		}
+	}
+	lg.RemovedDirs = removeEmptyDirs(stale)
 	lg.Done = true
 	_ = writeLogs(logPath, append(hist, lg))
 
 	s.mu.Lock()
 	delete(s.drafts, normKey(folder))
-	s.settings.UnselectedDir, s.settings.BackupDir = und, bkd
+	s.settings.SelectedDir, s.settings.UnselectedDir, s.settings.BackupDir = nm.Sel, nm.Und, nm.Bk
 	s.mu.Unlock()
 	s.saveDrafts()
 	s.saveSettings()
@@ -434,7 +455,10 @@ func (s *Server) apiRestore(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, err.Error())
 		return
 	}
-	writeJSON(w, map[string]any{"ok": len(errs) == 0, "restored": n, "errors": errs})
+	s.mu.Lock()
+	st := s.settings
+	s.mu.Unlock()
+	writeJSON(w, map[string]any{"ok": len(errs) == 0, "restored": n, "errors": errs, "settings": st})
 }
 
 func (s *Server) doRestore(folder string) (int, []string, error) {
@@ -456,6 +480,9 @@ func (s *Server) doRestore(folder string) (int, []string, error) {
 		}
 		for i := range lg.CreatedDirs {
 			lg.CreatedDirs[i] = re(lg.CreatedDirs[i])
+		}
+		for i := range lg.RemovedDirs {
+			lg.RemovedDirs[i] = re(lg.RemovedDirs[i])
 		}
 		lg.Folder = folder
 	}
@@ -480,9 +507,12 @@ func (s *Server) doRestore(folder string) (int, []string, error) {
 			errs = append(errs, fmt.Sprintf("%s: %v", filepath.Base(e.Path), err))
 		}
 	}
-	// 2) 이름/위치 되돌리기 (2단계)
+	// 2) 이름/위치 되돌리기 (2단계). 저장하면서 비어서 지운 예전 폴더는 다시 만듦
+	for _, d := range lg.RemovedDirs {
+		_ = os.MkdirAll(d, 0o755)
+	}
 	tag := strconv.FormatInt(time.Now().UnixNano(), 36)
-	type mv struct{ cur, tmp, back string }
+	type mv struct{ cur, tmp, back, to string }
 	var list []mv
 	for i, m := range lg.Moves {
 		cur := m.To
@@ -498,7 +528,7 @@ func (s *Server) doRestore(folder string) (int, []string, error) {
 				continue
 			}
 		}
-		list = append(list, mv{cur: cur, tmp: filepath.Join(filepath.Dir(cur), fmt.Sprintf(".~gpt_r%s_%d.tmp", tag, i)), back: m.From})
+		list = append(list, mv{cur: cur, tmp: filepath.Join(filepath.Dir(cur), fmt.Sprintf(".~gpt_r%s_%d.tmp", tag, i)), back: m.From, to: m.To})
 	}
 	moved := 0
 	for i := range list {
@@ -507,10 +537,12 @@ func (s *Server) doRestore(folder string) (int, []string, error) {
 			list[i].tmp = ""
 		}
 	}
+	pairs := map[string]string{} // 저장 후 경로 → 되돌린 경로 (보정 대기·고른 순서가 따라가게)
 	for _, m := range list {
 		if m.tmp == "" {
 			continue
 		}
+		_ = os.MkdirAll(filepath.Dir(m.back), 0o755)
 		if fileExists(m.back) {
 			alt := uniquePath(m.back, fileExists)
 			errs = append(errs, fmt.Sprintf("%s 이름이 이미 있어서 %s(으)로 되돌렸어요", filepath.Base(m.back), filepath.Base(alt)))
@@ -520,12 +552,21 @@ func (s *Server) doRestore(folder string) (int, []string, error) {
 			errs = append(errs, fmt.Sprintf("%s: %v", filepath.Base(m.back), err))
 			continue
 		}
+		pairs[normKey(m.to)] = m.back
 		moved++
 	}
 	for i := len(lg.CreatedDirs) - 1; i >= 0; i-- {
 		_ = os.Remove(lg.CreatedDirs[i]) // 비어 있을 때만 지워짐
 	}
 	_ = writeLogs(logPath, hist[:len(hist)-1])
+	s.followMoves(folder, pairs)
+	// 그 저장에서 폴더 이름을 바꿨다면 설정도 그 전 이름으로 (그 뒤에 이름을 또 바꾸지 않았을 때만)
+	if lg.PrevNames != nil && lg.Dirs != nil && s.defaultNames() == *lg.Dirs {
+		s.mu.Lock()
+		s.settings.SelectedDir, s.settings.UnselectedDir, s.settings.BackupDir = lg.PrevNames.Sel, lg.PrevNames.Und, lg.PrevNames.Bk
+		s.mu.Unlock()
+		s.saveSettings()
+	}
 	return moved, errs, nil
 }
 

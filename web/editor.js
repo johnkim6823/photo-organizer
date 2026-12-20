@@ -1,6 +1,8 @@
 import { healSpot, refineMask, estimateForeground, alphaLUT, composeInto, stampBrush, removeDust, changedSpots, setSpot, releaseCaches } from './imgproc.js';
-import { stainCore, stainSpots } from './stain.js';
-import { runIsnet, aiDevice } from './ai.js';
+import { stainCore, dilate, boxCut } from './stain.js';
+import { runIsnet, runLamaMany, lamaBatch, warmup, aiDevice } from './ai.js';
+import { planWindows, prepWindow, compositeWindow } from './lama.js';
+import { findQuad, findQuadEdges, edgePrep, scoreQuad, quadOk, outSize, warp, rectToQuad } from './persp.js';
 
 const $ = s => document.querySelector(s);
 const ui = {};
@@ -10,8 +12,11 @@ const BG_TOOLS = ['rect', 'keep', 'erase', 'lassoErase', 'lassoKeep'];
 const topOf = t => BG_TOOLS.includes(t) ? 'bg' : t;
 const CFG_KEY = 'gpt.toolcfg.v1';
 const CFG = (() => {
-  const d = { dust: { size: 55, dust: 6, sens: 55, tex: true }, heal: { size: 23 }, stain: { size: 60, scale: 35, str: 100, mode: 'both', tex: true, sens: 50, floor: true }, keep: { size: 35, hard: 50, smart: false }, erase: { size: 35, hard: 50, smart: false }, lastBgSub: 'rect', lastTool: 'dust', split: false };
+  const d = { dust: { size: 55, dust: 6, sens: 55, tex: true, ai: true }, auto: { dust: true, stain: true, ai: true, noBox: true }, heal: { size: 23 }, ai: { size: 18, instant: true }, stain: { size: 60, scale: 35, str: 100, mode: 'both', tex: true, sens: 50, floor: false }, keep: { size: 35, hard: 50, smart: false }, erase: { size: 35, hard: 50, smart: false }, lastBgSub: 'rect', lastTool: 'dust', split: false, v23: false, v26: false };
   try { const v = JSON.parse(localStorage.getItem(CFG_KEY) || 'null'); if (v) for (const k of Object.keys(d)) d[k] = typeof d[k] === 'object' ? { ...d[k], ...(v[k] || {}) } : (v[k] ?? d[k]); } catch { }
+  // v2.3: 먼지 제거(H)·얼룩 브러시가 빠지고 '자동 찾아 지우기'로 합쳐짐. 얼룩은 바닥만이 아니라 건프라 빼고 전체에서
+  if (!d.v23) { d.v23 = true; d.stain.floor = false; if (['heal', 'stain'].includes(d.lastTool)) d.lastTool = d.lastTool === 'heal' ? 'ai' : 'auto'; }
+  if (!d.v26) { d.v26 = true; d.auto.noBox = true; }
   return d;
 })();
 const saveCfg = () => { try { localStorage.setItem(CFG_KEY, JSON.stringify(CFG)); } catch { } };
@@ -46,6 +51,7 @@ function close(result) {
 
 async function start(opts, url, fromOrig) {
   Object.assign(ui, opts);
+  setTimeout(() => { if (E && ui.api) warmup({ ...ui, busy }); }, 1500);   // AI를 뒤에서 미리 준비 (GPU·모델 있을 때만)
   $('#editor').hidden = false;
   $('#edName').textContent = opts.item.name;
   const nv = opts.nav;
@@ -118,7 +124,7 @@ function toImg(e) {
   return { x: (mx - E.view.tx) / E.view.s, y: (my - E.view.ty) / E.view.s, mx, my, rx };
 }
 function brushR(tool = E.tool) {
-  const v = tool === 'dust' ? CFG.dust.size : tool === 'stain' ? CFG.stain.size : (CFG[tool]?.size ?? 35);
+  const v = tool === 'dust' ? CFG.dust.size : tool === 'stain' ? CFG.stain.size : tool === 'ai' ? CFG.ai.size : (CFG[tool]?.size ?? 35);
   return rOf(v);
 }
 
@@ -167,15 +173,15 @@ function ringFor() {
   const op = E.op;
   if (!E.ptr || E.space || (op && op.kind !== 'dust' && op.kind !== 'stroke')) return null;
   const t = E.tool;
-  const r = t === 'heal' ? E.lastR : (t === 'dust' || t === 'stain' || t === 'keep' || t === 'erase') ? brushR() : 0;
+  const r = t === 'heal' ? E.lastR : (t === 'dust' || t === 'stain' || t === 'ai' || t === 'keep' || t === 'erase') ? brushR() : 0;
   if (!r) return null;
-  return { r, color: t === 'keep' ? '#2ecc71' : t === 'erase' ? '#ff5a5a' : t === 'dust' ? '#ffc83c' : t === 'stain' ? '#5ab4ff' : '#ffffff' };
+  return { r, color: t === 'keep' ? '#2ecc71' : t === 'erase' ? '#ff5a5a' : t === 'dust' ? '#ffc83c' : t === 'stain' ? '#5ab4ff' : t === 'ai' ? '#ff6ad5' : '#ffffff' };
 }
 function drawMain(dpr, v, ox) {
   vctx.setTransform(dpr * v.s, 0, 0, dpr * v.s, ox + dpr * v.tx, dpr * v.ty);
   vctx.imageSmoothingEnabled = v.s < 2; vctx.imageSmoothingQuality = 'high';
   vctx.shadowColor = 'rgba(0,0,0,.18)'; vctx.shadowBlur = 12 / v.s;
-  const cropMode = E.tool === 'crop' && E.geom && !E.compare;
+  const cropMode = E.tool === 'crop' && E.geom && !E.compare && !E.persp;
   if (cropMode) { vctx.save(); vctx.translate(E.W / 2, E.H / 2); vctx.rotate(geomAngle()); vctx.translate(-E.W / 2, -E.H / 2); }
   vctx.fillStyle = '#fff'; vctx.fillRect(0, 0, E.W, E.H);
   vctx.shadowBlur = 0; vctx.shadowColor = 'transparent';
@@ -217,12 +223,18 @@ function drawMain(dpr, v, ox) {
       vctx.fillStyle = E.tool === 'lassoKeep' ? 'rgba(40,180,100,.18)' : 'rgba(230,60,60,.18)'; vctx.fill();
       vctx.setLineDash([6 * lw, 4 * lw]); vctx.lineWidth = 2 * lw; vctx.strokeStyle = E.tool === 'lassoKeep' ? '#1f9d63' : '#d64545'; vctx.stroke(); vctx.setLineDash([]);
     }
-    if (op?.kind === 'dust' && op.pts.length >= 2) {
-      vctx.lineCap = vctx.lineJoin = 'round'; vctx.lineWidth = brushR() * 2; vctx.strokeStyle = E.tool === 'stain' ? 'rgba(60,150,230,.35)' : 'rgba(255,200,60,.35)';
-      vctx.beginPath(); vctx.moveTo(op.pts[0], op.pts[1]); for (let k = 2; k < op.pts.length; k += 2) vctx.lineTo(op.pts[k], op.pts[k + 1]);
-      if (op.pts.length === 2) vctx.lineTo(op.pts[0] + 0.01, op.pts[1]);
+    const strokePath = (pts, R, color) => {
+      vctx.lineCap = vctx.lineJoin = 'round'; vctx.lineWidth = R * 2; vctx.strokeStyle = color;
+      vctx.beginPath(); vctx.moveTo(pts[0], pts[1]); for (let k = 2; k < pts.length; k += 2) vctx.lineTo(pts[k], pts[k + 1]);
+      if (pts.length === 2) vctx.lineTo(pts[0] + 0.01, pts[1]);
       vctx.stroke(); vctx.lineCap = vctx.lineJoin = 'butt';
+    };
+    if (E.aiPend) for (const pp of E.aiPend.paths) strokePath(pp.pts, pp.R, 'rgba(255,90,200,.38)');
+    if (op?.kind === 'dust' && op.pts.length >= 2) {
+      strokePath(op.pts, brushR(), op.tool === 'stain' ? 'rgba(60,150,230,.35)' : op.tool === 'ai' ? 'rgba(255,90,200,.38)' : 'rgba(255,200,60,.35)');
     }
+    if (E.persp) drawPersp(lw);
+    if (E.sizePv && performance.now() - E.sizePv.t < 2200) drawSizePreview(lw);
     const rg = ringFor(); if (rg) pointerRing(E.ptr.x, E.ptr.y, rg.r, rg.color, lw);
   }
   zoomText(Math.round(v.s * 100) + '%' + (aiDevice() ? ` · AI: ${aiDevice()}` : ''));
@@ -247,7 +259,7 @@ function drawReview(dpr, v) {
         vctx.beginPath(); vctx.ellipse(sp.x, sp.y, ra, rb2, 0, 0, Math.PI * 2);
         vctx.lineWidth = (cur ? 6 : 4) * lw; vctx.strokeStyle = cur ? 'rgba(255,255,255,.9)' : 'rgba(0,0,0,.55)'; vctx.setLineDash([]); vctx.stroke();
         if (sp.keep) vctx.setLineDash([4 * lw, 3 * lw]);
-        vctx.lineWidth = (cur ? 3 : 2) * lw; vctx.strokeStyle = sp.keep ? '#22d36b' : '#ff2d2d'; vctx.stroke();
+        vctx.lineWidth = (cur ? 3 : 2) * lw; vctx.strokeStyle = sp.keep ? '#22d36b' : sp.kind === 'stain' ? '#3aa0ff' : '#ff2d2d'; vctx.stroke();
       }
       vctx.setLineDash([]);
     }
@@ -274,7 +286,7 @@ function pointerRing(x, y, r, color, lw) {
   vctx.fillStyle = 'rgba(0,0,0,.75)'; vctx.beginPath(); vctx.arc(x, y, 3 * lw, 0, Math.PI * 2); vctx.fill();
   vctx.fillStyle = color; vctx.beginPath(); vctx.arc(x, y, 1.8 * lw, 0, Math.PI * 2); vctx.fill();
 }
-function cursorFor() { if (E.review) return E.space ? 'grab' : 'crosshair'; return E.space || E.tool === 'pan' ? 'grab' : ['heal', 'dust', 'stain', 'keep', 'erase'].includes(E.tool) ? 'none' : 'crosshair'; }
+function cursorFor() { if (E.review) return E.space ? 'grab' : 'crosshair'; return E.space || E.tool === 'pan' ? 'grab' : ['heal', 'dust', 'stain', 'ai', 'keep', 'erase'].includes(E.tool) ? 'none' : E.tool === 'auto' ? 'default' : 'crosshair'; }
 function cmpCanvas() {
   if (!E.cmp) { E.cmp = document.createElement('canvas'); E.cmp.width = E.W; E.cmp.height = E.H; E.cmp.getContext('2d').putImageData(new ImageData(E.src, E.W, E.H), 0, 0); }
   return E.cmp;
@@ -512,13 +524,20 @@ async function runDust(sel, rect, review = false) {
   const r = CFG.dust.dust, sens = CFG.dust.sens, tex = CFG.dust.tex;
   const big = rect.w * rect.h > 2.5e6;
   if (big) { busy('먼지 찾는 중…'); await new Promise(res => setTimeout(res, 30)); }
-  const rr = { x: rect.x, y: rect.y, w: rect.w, h: rect.h };
+  const rr = { x: Math.max(0, rect.x - 4), y: Math.max(0, rect.y - 4) };   // AI로 채울 때 가장자리까지 담기게
+  rr.w = Math.min(E.W, rect.x + rect.w + 4) - rr.x; rr.h = Math.min(E.H, rect.y + rect.h + 4) - rr.y;
   let beforeCv = null;
   if (review) { beforeCv = document.createElement('canvas'); beforeCv.width = E.W; beforeCv.height = E.H; beforeCv.getContext('2d').drawImage(E.out, 0, 0); }
   const before = getRegion(E.buf, 4, rr);
-  const n = removeDust(E.buf, E.W, E.H, sel, rr, r, sens, tex);
+  const n = removeDust(E.buf, E.W, E.H, sel, rect, r, sens, tex);
   if (big) unbusy();
   if (!n) { setRegion(E.buf, 4, rr, before); ui.toast('지울 먼지를 못 찾았어요. 민감도를 올리거나 먼지 크기를 키워 보세요', 3500); return; }
+  let viaAi = false;
+  if (CFG.dust.ai && !review) {
+    try { const res = await aiRefill(before, rr, '🪄 찾은 먼지를 AI로 채우는 중…'); viaAi = res.done > 0; }
+    catch (e) { if (e.message !== 'cancel') ui.toast('AI를 쓰지 못해서 예전 방식으로 지웠어요: ' + e.message, 5000); }
+    unbusy();
+  }
   if (review) {
     updateBase(rr); if (E.mask) { invalidateFG(rr); scheduleFG(); }
     composeRect(rr.x, rr.y, rr.x + rr.w, rr.y + rr.h);
@@ -533,14 +552,50 @@ async function runDust(sel, rect, review = false) {
   E.active = null;
   updateBase(rr); if (E.mask) { invalidateFG(rr); scheduleFG(); }
   composeRect(rr.x, rr.y, rr.x + rr.w, rr.y + rr.h); requestDraw();
-  ui.toast(`먼지를 정리했어요 (${n.toLocaleString()}픽셀). 마음에 안 들면 Ctrl+Z`, 2500);
+  ui.toast(`먼지를 정리했어요${viaAi ? ' (AI로 채움)' : ''}. 마음에 안 들면 Ctrl+Z`, 2500);
 }
-$('#btnDustAll').onclick = () => {
-  if (!E) return;
-  let sel = null;
-  if (E.mask) { sel = new Uint8Array(E.W * E.H); for (let i = 0; i < sel.length; i++) sel[i] = E.mask[i] < 128 ? 1 : 0; }
-  runDust(sel, { x: 0, y: 0, w: E.W, h: E.H }, true);
-};
+
+
+/* ---------- 🪄 AI 지우개 (LaMa) ---------- */
+// 칠한 곳을 AI가 주변 모양(패널 라인·모서리·무늬)을 이어서 새로 그려 채움. 칠한 곳 밖은 그대로
+async function runAiErase(sel, rect) {
+  const plan = planWindows(sel, E.W, E.H, rect);
+  if (!plan.wins.length) return false;
+  const rr = plan.rr, before = getRegion(E.buf, 4, rr), n = plan.wins.length;
+  try {
+    for (let k = 0; k < n;) {
+      const B = Math.min(lamaBatch(), n - k), wins = plan.wins.slice(k, k + B);
+      const outs = await runLamaMany(wins.map(win => prepWindow(E.buf, E.W, sel, win, plan)), { ...ui, busy }, n > 1 ? `🪄 AI가 지우는 중… ${k + B}/${n}` : '🪄 AI가 지우는 중…');
+      wins.forEach((win, b) => compositeWindow(E.buf, E.W, win, outs[b], plan));
+      k += B;
+    }
+  } catch (e) {
+    setRegion(E.buf, 4, rr, before); unbusy();
+    if (e.message !== 'cancel') ui.toast('AI 지우개를 쓰지 못했어요: ' + e.message, 6000);
+    return false;
+  }
+  unbusy();
+  pushUndo({ kind: 'pix', r: rr, data: before });
+  E.active = null;
+  updateBase(rr); if (E.mask) { invalidateFG(rr); scheduleFG(); }
+  composeRect(rr.x, rr.y, rr.x + rr.w, rr.y + rr.h); requestDraw();
+  const big = plan.wins.some(w => !w.native);
+  ui.toast(big ? 'AI로 지웠어요. 넓게 칠한 곳은 조금 흐릴 수 있어요 — 작게 나눠 칠하면 더 선명해요 (되돌리기 Ctrl+Z)' : 'AI로 지웠어요. 어색하면 Ctrl+Z 후 조금 더 넉넉히 칠해 보세요', 3000);
+  return true;
+}
+function aiStroke(op, rect) {
+  if (CFG.ai.instant) { runAiErase(op.sel, rect).then(() => requestDraw()); return; }
+  const P = E.aiPend ||= { sel: op.sel, x0: E.W, y0: E.H, x1: 0, y1: 0, paths: [] };
+  P.x0 = Math.min(P.x0, rect.x); P.y0 = Math.min(P.y0, rect.y); P.x1 = Math.max(P.x1, rect.x + rect.w); P.y1 = Math.max(P.y1, rect.y + rect.h);
+  P.paths.push({ pts: op.pts, R: brushR('ai') });
+  syncOpts();
+}
+async function aiRunPending() {
+  const P = E?.aiPend; if (!P || isBusy()) return;
+  const ok = await runAiErase(P.sel, { x: P.x0, y: P.y0, w: P.x1 - P.x0, h: P.y1 - P.y0 });
+  if (ok && E) { E.aiPend = null; syncOpts(); requestDraw(); }
+}
+function aiClearPending() { if (!E?.aiPend) return; E.aiPend = null; syncOpts(); requestDraw(); }
 
 /* ---------- AI 얼룩 자동 찾기 ---------- */
 // 건프라 영역: 배경 바꾸기로 이미 고른 게 있으면 그것, 없으면 AI로 한 번 찾아 기억 (사진이 바뀌면 다시)
@@ -563,39 +618,142 @@ async function subjectMask() {
   E.subj = out;
   return out;
 }
-$('#btnStainAuto').onclick = async () => {
+/* 박스 그림 제외: 박스 아래 모서리(가로로 곧은 경계)가 보이고 그 위가 그림이면
+   찾을 곳 = 모서리 아래(바닥·매트) + AI가 찾은 건프라(조금 넓게).
+   모서리를 못 찾거나(가까이 찍은 사진 등) 위쪽이 평평한 배경지면 null = 예전처럼 전체에서 찾음
+   (AI의 건프라 구분은 가까이 찍으면 일부만 잡을 때가 있어서, 그것만 믿고 좁히지 않음) */
+function searchArea(subj) {
+  const W = E.W, H = E.H;
+  const r = stainCore(E.buf, W, H, { rect: { x: 0, y: 0, w: W, h: H }, sel: null, subj, S: stainS(CFG.stain.scale), strength: 1, mode: 'both', auto: true, sens: 50, floorOnly: true, floorOut: true });
+  if (!r.floor) return null;
+  const { qw, qh, f } = r, n = qw * qh;
+  const cut = cutAtBoxEdge(r.floor, qw, qh, f, subj, true);
+  if (!cut) return null;
+  const ok = new Uint8Array(n);
+  for (let y = 0; y < qh; y++) for (let x = 0; x < qw; x++) if (y >= cut.lineY(x) + 2) ok[y * qw + x] = 1;
+  if (cut.sb) { const sd = dilate(cut.sb, qw, qh, Math.max(2, Math.round(12 / f))); for (let q = 0; q < n; q++) if (sd[q]) ok[q] = 1; }
+  const sel = new Uint8Array(W * H);
+  for (let y = 0; y < H; y++) {
+    const qy = Math.min(qh - 1, (y / f) | 0) * qw, o = y * W;
+    for (let x = 0; x < W; x++) sel[o + x] = ok[qy + Math.min(qw - 1, (x / f) | 0)];
+  }
+  return { sel };
+}
+/* 박스 아래 모서리(가로로 길게 곧은 경계) 찾기 → 그 위쪽이 그림(무늬·색이 많은 곳)이면 바닥에서 뺌
+   어두운 박스와 검은 매트처럼 차이가 작아도, 한 방향으로 곧게 이어진 경계는 잘 보임 */
+function cutAtBoxEdge(floor, qw, qh, f, subj, info) {
+  const c = boxCut(E.buf, E.W, E.H, floor, qw, qh, f, subj);
+  if (!c) return false;
+  if (info) return c;
+  for (let y = 0; y < qh; y++) for (let x = 0; x < qw; x++) if (y < c.lineY(x) + 2) floor[y * qw + x] = 0;
+  return true;
+}
+/* ---------- 🔍 자동 찾아 지우기: 먼지·얼룩을 찾고, 찾은 곳을 AI 지우개로 채움 ---------- */
+// 예전 방식으로 고친 곳(before와 달라진 픽셀)을 AI로 다시 채움. 멈추면 남은 곳은 예전 방식 그대로 둠
+async function aiRefill(before, rr, label) {
+  const W = E.W, H = E.H, buf = E.buf, sel = new Uint8Array(W * H);
+  let x0 = W, y0 = H, x1 = -1, y1 = -1;
+  for (let y = 0; y < rr.h; y++) {
+    let i = ((y + rr.y) * W + rr.x) * 4, j = y * rr.w * 4;
+    for (let x = 0; x < rr.w; x++, i += 4, j += 4) {
+      if (buf[i] === before[j] && buf[i + 1] === before[j + 1] && buf[i + 2] === before[j + 2]) continue;
+      const gx = x + rr.x, gy = y + rr.y; sel[gy * W + gx] = 1;
+      if (gx < x0) x0 = gx; if (gx > x1) x1 = gx; if (gy < y0) y0 = gy; if (gy > y1) y1 = gy;
+    }
+  }
+  if (x1 < 0) return { done: 0, total: 0 };
+  // 다루는 범위가 rr 밖으로 나가지 않게 (되돌리기·검토가 rr 기준)
+  const inner = { x: Math.max(rr.x + 4, x0), y: Math.max(rr.y + 4, y0) };
+  inner.w = Math.min(rr.x + rr.w - 4, x1 + 1) - inner.x; inner.h = Math.min(rr.y + rr.h - 4, y1 + 1) - inner.y;
+  const plan = planWindows(sel, W, H, inner.w > 0 && inner.h > 0 ? inner : { x: x0, y: y0, w: x1 - x0 + 1, h: y1 - y0 + 1 });
+  const n = plan.wins.length, stop = $('#edBusyStop');
+  E.aiStop = false; stop.disabled = false; stop.hidden = n < 2;
+  let k = 0;
+  try {
+    while (k < n) {
+      if (E.aiStop) break;
+      const B = Math.min(lamaBatch(), n - k), wins = plan.wins.slice(k, k + B);
+      const list = wins.map(win => prepWindow(buf, W, sel, win, plan));
+      const pos = B > 1 ? `${k + 1}~${k + B}/${n}` : `${k + 1}/${n}`;
+      const outs = await runLamaMany(list, { ...ui, busy }, n > 1 ? `${label} ${pos}` : label);
+      wins.forEach((win, b) => compositeWindow(buf, W, win, outs[b], plan));
+      k += B;
+    }
+  } finally { stop.hidden = true; }
+  return { done: k, total: n };
+}
+async function autoAll() {
   if (!E || isBusy() || E.review) return;
-  let subj = null;
-  try { busy('AI가 건프라를 찾는 중…'); subj = await subjectMask(); }
-  catch (e) { ui.toast('AI를 쓸 수 없어서 건프라 구분 없이 찾아요 (' + e.message + ')', 4000); subj = null; }
-  if (!E) return;
-  busy('얼룩 찾는 중…'); await new Promise(r => setTimeout(r, 30));
+  if (!CFG.auto.dust && !CFG.auto.stain) return ui.toast('먼지 찾기나 얼룩 찾기 중 하나는 켜 주세요', 2500);
   const full = { x: 0, y: 0, w: E.W, h: E.H };
+  let subj = null;
+  const T = { t0: performance.now() }, sec = (a, b) => ((b - a) / 1000).toFixed(1);
+  if (CFG.auto.stain || CFG.auto.noBox) {
+    try { busy('AI가 건프라를 찾는 중…'); subj = await subjectMask(); }
+    catch (e) { if (e.message === 'cancel') { unbusy(); return; } ui.toast('AI를 쓸 수 없어서 건프라 구분 없이 찾아요 (' + e.message + ')', 4000); subj = null; }
+    if (!E) return;
+  }
+  T.t1 = performance.now();
+  busy('먼지·얼룩 찾는 중…'); await new Promise(r => setTimeout(r, 30));
+  let area = null;
+  if (CFG.auto.noBox && CFG.auto.dust) {
+    try { area = searchArea(subj); } catch (e) { area = null; console.warn(e); }
+  }
   const beforeCv = document.createElement('canvas'); beforeCv.width = E.W; beforeCv.height = E.H; beforeCv.getContext('2d').drawImage(E.out, 0, 0);
   const all = getRegion(E.buf, 4, full);
-  let res;
+  let nd = 0, ns = 0;
   try {
-    res = stainCore(E.buf, E.W, E.H, { rect: full, sel: null, subj, S: stainS(CFG.stain.scale), strength: CFG.stain.str / 100, mode: CFG.stain.mode, auto: true, sens: CFG.stain.sens, texMatch: CFG.stain.tex, floorOnly: CFG.stain.floor });
-  } catch (e) { res = null; ui.toast('얼룩을 찾다가 문제가 생겼어요: ' + e.message, 4000); }
-  unbusy();
-  if (!res || !res.changed || !res.comps.length) {
-    setRegion(E.buf, 4, full, all); beforeCv.width = 1;
-    if (res) ui.toast(CFG.stain.floor ? '바닥에서 눈에 띄는 얼룩을 못 찾았어요. 민감도를 올리거나 "바닥에서만 찾기"를 끄거나, 브러시로 직접 칠해 보세요' : '눈에 띄는 얼룩을 못 찾았어요. 민감도를 올리거나 브러시로 직접 칠해 보세요', 4500);
-    return;
+    if (CFG.auto.dust) nd = removeDust(E.buf, E.W, E.H, area?.sel || null, full, CFG.dust.dust, CFG.dust.sens, CFG.dust.tex);
+    area = null;
+    var afterDust = CFG.auto.stain ? E.buf.slice() : null;   // 얼룩이 바꾼 곳을 따로 알아 두려고 (원 색 구분)
+    if (CFG.auto.stain) {
+      const res = stainCore(E.buf, E.W, E.H, { rect: full, sel: null, subj, S: stainS(CFG.stain.scale), strength: 1, mode: CFG.stain.mode, auto: true, sens: CFG.stain.sens, texMatch: true, floorOnly: CFG.auto.noBox, floorHook: CFG.auto.noBox ? (fl, qw, qh, f) => cutAtBoxEdge(fl, qw, qh, f, subj) : null });
+      ns = res?.changed ? res.comps.length : 0;
+    }
+  } catch (e) { setRegion(E.buf, 4, full, all); unbusy(); ui.toast('찾다가 문제가 생겼어요: ' + e.message, 4000); return; }
+  let stainSel = null;
+  if (afterDust && ns) {
+    stainSel = new Uint8Array(E.W * E.H); const b = E.buf;
+    for (let q = 0, i = 0; q < stainSel.length; q++, i += 4) if (b[i] !== afterDust[i] || b[i + 1] !== afterDust[i + 1] || b[i + 2] !== afterDust[i + 2]) stainSel[q] = 1;
   }
-  const rr = res.rect, before = getRegion(all, 4, rr);
-  updateBase(rr); if (E.mask) { invalidateFG(rr); scheduleFG(); }
-  composeRect(rr.x, rr.y, rr.x + rr.w, rr.y + rr.h);
-  const spots = stainSpots(E.buf, E.W, before, rr, res);
+  afterDust = null;
+  if (!nd && !ns) {
+    setRegion(E.buf, 4, full, all); unbusy(); beforeCv.width = 1;
+    ui.toast('눈에 띄는 먼지·얼룩을 못 찾았어요. 민감도를 올리거나 🪄 AI 지우개(A)로 직접 칠해 보세요', 4500); return;
+  }
+  let how = '', aiN = 0;
+  T.t2 = performance.now();
+  if (CFG.auto.ai) {
+    try {
+      const r = await aiRefill(all, full, '🪄 찾은 곳을 AI로 채우는 중…'); aiN = r.done;
+      how = r.done < r.total ? ` — AI로 채운 묶음 ${r.done}/${r.total}, 나머지는 예전 방식` : ' — AI로 채웠어요';
+    } catch (e) { if (e.message !== 'cancel') ui.toast('AI를 쓰지 못해서 예전 방식으로 고쳤어요: ' + e.message, 5000); how = ' — 예전 방식'; }
+  }
+  T.t3 = performance.now();
+  const dev = aiDevice() ? ` (${aiDevice()})` : '';
+  E.lastTiming = `⏱ 건프라 찾기 ${sec(T.t0, T.t1)}초 · 먼지·얼룩 찾기 ${sec(T.t1, T.t2)}초` + (CFG.auto.ai ? ` · AI 채우기 ${aiN}곳 묶음 ${sec(T.t2, T.t3)}초${dev}` : '') + ` · 합계 ${sec(T.t0, T.t3)}초`;
+  unbusy();
+  if (!E) return;
+  updateBase(full); if (E.mask) { invalidateFG(full); scheduleFG(); }
+  composeAll();
+  const spots = changedSpots(E.buf, E.W, all, full);
+  // 원 색: 얼룩이 바꾼 픽셀이 많은 덩어리는 얼룩(파랑), 나머지는 먼지(빨강)
+  for (const sp of spots) {
+    let k = 0; if (stainSel) for (let t = 0; t < sp.px.length; t++) k += stainSel[sp.px[t]];
+    sp.kind = stainSel && k > sp.px.length * 0.4 ? 'stain' : 'dust';
+  }
   const band = Math.max(40, E.H / 12);
   spots.sort((a, b) => Math.floor(a.y / band) - Math.floor(b.y / band) || a.x - b.x);
-  startReview({ rr, before, beforeCv, spots, n: res.changed, noun: '얼룩' });
-};
+  startReview({ rr: full, before: all, beforeCv, spots, n: spots.length, noun: nd && ns ? '먼지·얼룩' : nd ? '먼지' : '얼룩', how, timing: E.lastTiming });
+}
 
 /* ---------- 먼지 검토 (반영하기 / 되돌리기) ---------- */
 function startReview(R) {
   E.review = { noun: '먼지', ...R, idx: -1, marks: $('#rvMarks').checked, ops: [], redo: [] };
   $('#rvNoun').textContent = E.review.noun;
+  $('#rvHow').textContent = E.review.how || '';
+  $('#rvTime').textContent = E.review.timing || ''; $('#rvTime').hidden = !E.review.timing;
+  $('#rvBlueTxt').hidden = !R.spots.some(sp => sp.kind === 'stain');
   E.active = null; E.op = null;
   $('#editor').classList.add('reviewing');
   $('#dustReview').hidden = false;
@@ -770,6 +928,7 @@ function cropMove(op, p) {
   E.geom.rect = { x: sx < 0 ? ax - w : ax, y: sy < 0 ? ay - h : ay, w, h };
 }
 function setImage(st) {
+  E.aiPend = null; E.persp = null; $('#perspRow').hidden = true;   // 크기가 바뀌면 모아 둔 칠한 곳은 버림
   E.W = st.W; E.H = st.H; E.buf = st.buf; E.src = st.src; E.mask = st.mask;
   E.base.width = E.W; E.base.height = E.H; E.bctx.putImageData(new ImageData(E.buf, E.W, E.H), 0, 0);
   E.out.width = E.W; E.out.height = E.H;
@@ -818,6 +977,100 @@ $('#cropRatio').onchange = e => { if (!E?.geom) return; E.geom.ratio = e.target.
 $('#cropReset').onclick = () => { if (!E) return; resetGeom(); setTool('crop'); requestDraw(); };
 $('#cropApply').onclick = () => E && applyGeom();
 
+/* ---------- 크기 원 미리 보기: 먼지·얼룩 크기 슬라이더를 움직이면 사진 가운데에 그 크기의 원 ---------- */
+function showSizePreview(kind) {
+  if (!E) return;
+  E.sizePv = { kind, t: performance.now() }; requestDraw();
+  clearTimeout(E.sizePvT); E.sizePvT = setTimeout(requestDraw, 2300);
+}
+function drawSizePreview(lw) {
+  const p = panel(), v = E.view, cx = (p.w / 2 - v.tx) / v.s, cy = (p.top + p.h / 2 - v.ty) / v.s;
+  const dust = E.sizePv.kind === 'dust', r = dust ? CFG.dust.dust : stainS(CFG.stain.scale), color = dust ? '#ff2d2d' : '#3aa0ff';
+  const R = Math.max(r, 3 * lw);
+  vctx.setLineDash([]);
+  vctx.lineWidth = 4 * lw; vctx.strokeStyle = 'rgba(0,0,0,.6)'; vctx.beginPath(); vctx.arc(cx, cy, R, 0, Math.PI * 2); vctx.stroke();
+  vctx.lineWidth = 2 * lw; vctx.strokeStyle = color; vctx.beginPath(); vctx.arc(cx, cy, R, 0, Math.PI * 2); vctx.stroke();
+  vctx.fillStyle = dust ? 'rgba(255,45,45,.18)' : 'rgba(58,160,255,.18)'; vctx.fill();
+  const txt = dust ? `먼지 크기: 이 원(지름 ${r * 2}px)보다 작은 점 · 민감도 ${CFG.dust.sens}` : `얼룩 크기: 이 원(지름 ${r * 2}px) 정도까지 · 민감도 ${CFG.stain.sens}`;
+  vctx.font = `${13 * lw}px Pretendard, sans-serif`; vctx.textAlign = 'center';
+  const ty = cy + R + 20 * lw, tw = vctx.measureText(txt).width;
+  vctx.fillStyle = 'rgba(0,0,0,.72)'; vctx.fillRect(cx - tw / 2 - 8 * lw, ty - 15 * lw, tw + 16 * lw, 22 * lw);
+  vctx.fillStyle = '#fff'; vctx.fillText(txt, cx, ty); vctx.textAlign = 'start';
+}
+
+/* ---------- 📐 반듯하게 펴기 (원근 보정) ---------- */
+function perspStart(q) {
+  const m = Math.min(E.W, E.H) * 0.06;
+  E.persp = { q: q ? q.map(p => ({ x: Math.max(0, Math.min(E.W, p.x)), y: Math.max(0, Math.min(E.H, p.y)) })) : [{ x: m, y: m }, { x: E.W - m, y: m }, { x: E.W - m, y: E.H - m }, { x: m, y: E.H - m }] };
+  $('#perspRow').hidden = false; requestDraw();
+}
+function perspHit(p) {
+  const R = 16 / E.view.s; let best = -1, bd = R;
+  E.persp.q.forEach((c, i) => { const d = Math.hypot(p.x - c.x, p.y - c.y); if (d <= bd) { bd = d; best = i; } });
+  return best;
+}
+function drawPersp(lw) {
+  const q = E.persp.q;
+  // 바깥은 어둡게
+  vctx.save(); vctx.beginPath(); vctx.rect(0, 0, E.W, E.H); vctx.moveTo(q[0].x, q[0].y); for (let i = 3; i >= 0; i--) vctx.lineTo(q[i].x, q[i].y); vctx.closePath();
+  vctx.fillStyle = 'rgba(0,0,0,.38)'; vctx.fill('evenodd'); vctx.restore();
+  // 펴진 뒤의 격자(3×3)를 사진 위에 미리 그림 → 세로선·가로선이 박스 무늬와 나란하면 잘 맞은 것
+  const ok = quadOk(q, E.W, E.H), m = ok ? rectToQuad(1, 1, q) : null;
+  if (m) {
+    const P = (u, v) => { const z = m[6] * u + m[7] * v + 1; return [(m[0] * u + m[1] * v + m[2]) / z, (m[3] * u + m[4] * v + m[5]) / z]; };
+    vctx.lineWidth = 1 * lw; vctx.strokeStyle = 'rgba(255,255,255,.55)';
+    for (let k = 1; k < 3; k++) {
+      vctx.beginPath(); vctx.moveTo(...P(k / 3, 0)); vctx.lineTo(...P(k / 3, 1)); vctx.stroke();
+      vctx.beginPath(); vctx.moveTo(...P(0, k / 3)); vctx.lineTo(...P(1, k / 3)); vctx.stroke();
+    }
+  }
+  vctx.lineWidth = 2.5 * lw; vctx.strokeStyle = ok ? '#ff4fc3' : '#ff3030';
+  vctx.beginPath(); vctx.moveTo(q[0].x, q[0].y); for (let i = 1; i < 4; i++) vctx.lineTo(q[i].x, q[i].y); vctx.closePath(); vctx.stroke();
+  for (const c of q) {
+    vctx.beginPath(); vctx.arc(c.x, c.y, 9 * lw, 0, Math.PI * 2); vctx.fillStyle = 'rgba(255,79,195,.35)'; vctx.fill();
+    vctx.lineWidth = 2 * lw; vctx.strokeStyle = '#fff'; vctx.stroke();
+    vctx.beginPath(); vctx.arc(c.x, c.y, 2.5 * lw, 0, Math.PI * 2); vctx.fillStyle = '#ff4fc3'; vctx.fill();
+  }
+}
+// 테두리 직선으로 찾은 것과 AI(ISNet)가 찾은 물체 모양에서 나온 것 중 테두리에 더 잘 맞는 쪽
+async function perspFind() {
+  if (!E || isBusy()) return;
+  busy('박스 테두리 찾는 중…'); await new Promise(r => setTimeout(r, 30));
+  const P = edgePrep(E.buf, E.W, E.H);
+  const cands = [];
+  const e = findQuadEdges(E.buf, E.W, E.H, P); if (e) cands.push({ q: e.q, s: e.score, by: '테두리' });
+  try {
+    busy('AI가 물체 모양을 찾는 중…');
+    const m = await subjectMask();
+    const q = m && findQuad(m, E.W, E.H); if (q) cands.push({ q, s: scoreQuad(P, q), by: 'AI' });
+  } catch (err) { if (err.message !== 'cancel') ui.toast('AI를 쓸 수 없어서 테두리만 보고 찾았어요', 3000); }
+  unbusy();
+  if (!E) return;
+  cands.sort((a, b) => b.s - a.s);
+  const c = cands[0];
+  if (!c || c.s < 0.15) { perspStart(null); ui.toast('모서리를 확실히 못 찾았어요. 분홍 점 4개를 박스 모서리에 직접 맞춰 주세요', 4000); return; }
+  perspStart(c.q);
+  ui.toast('모서리를 찾았어요. 어긋난 점은 끌어서 맞추고 Enter를 누르세요', 3500);
+}
+async function applyPersp() {
+  const q = E?.persp?.q; if (!q) return;
+  if (!quadOk(q, E.W, E.H)) return ui.toast('네 점이 꼬였거나 너무 작아요. 왼쪽 위·오른쪽 위·오른쪽 아래·왼쪽 아래 순서로 맞춰 주세요', 4000);
+  const sz = outSize(q, E.W, E.H);
+  busy('반듯하게 펴는 중…'); await new Promise(r => setTimeout(r, 30));
+  try {
+    const buf = warp(E.buf, E.W, E.H, 4, q, sz.w, sz.h), src = warp(E.src, E.W, E.H, 4, q, sz.w, sz.h);
+    const mask = E.mask ? warp(E.mask, E.W, E.H, 1, q, sz.w, sz.h) : null;
+    pushUndo({ kind: 'geom', state: { W: E.W, H: E.H, buf: E.buf, src: E.src, mask: E.mask } });
+    setImage({ W: sz.w, H: sz.h, buf, src, mask });
+    E.geom = null; resetGeom(); fit();
+  } finally { unbusy(); }
+  ui.toast(`반듯하게 폈어요 (${sz.w} × ${sz.h}). 가장자리가 비면 자르기로 다듬고, 되돌리려면 Ctrl+Z`, 3500);
+}
+$('#perspAi').onclick = () => perspFind();
+$('#perspManual').onclick = () => E && perspStart(null);
+$('#perspApply').onclick = () => applyPersp();
+$('#perspCancel').onclick = () => { if (!E) return; E.persp = null; $('#perspRow').hidden = true; requestDraw(); };
+
 /* ---------- 마우스 ---------- */
 cv.addEventListener('contextmenu', e => e.preventDefault());
 cv.addEventListener('wheel', e => {
@@ -829,11 +1082,15 @@ cv.addEventListener('pointerdown', e => {
   cv.setPointerCapture(e.pointerId);
   const p = toImg(e);
   if (E.review && e.button === 0 && !E.space) { E.op = { kind: 'rvRect', x0: p.x, y0: p.y, x: p.x, y: p.y, w: 0, h: 0, mx: p.rx, my: p.my, add: e.shiftKey }; return; }
-  if (E.review || e.button === 1 || e.button === 2 || E.space || E.tool === 'pan') { E.op = { kind: 'pan', mx: p.rx, my: p.my, tx: E.view.tx, ty: E.view.ty }; cv.style.cursor = 'grabbing'; return; }
+  if (E.review || e.button === 1 || e.button === 2 || E.space || E.tool === 'pan' || E.tool === 'auto') { E.op = { kind: 'pan', mx: p.rx, my: p.my, tx: E.view.tx, ty: E.view.ty }; cv.style.cursor = 'grabbing'; return; }
   if (e.button !== 0) return;
-  if (E.tool === 'crop') { E.op = cropHit(p); requestDraw(); return; }
-  if (E.tool === 'dust' || E.tool === 'stain') {
-    E.op = { kind: 'dust', tool: E.tool, sel: new Uint8Array(E.W * E.H), last: p, pts: [p.x, p.y], bx0: E.W, by0: E.H, bx1: 0, by1: 0 };
+  if (E.tool === 'crop') {
+    if (E.persp) { const k = perspHit(p); E.op = k >= 0 ? { kind: 'persp', k } : { kind: 'pan', mx: p.rx, my: p.my, tx: E.view.tx, ty: E.view.ty }; requestDraw(); return; }
+    E.op = cropHit(p); requestDraw(); return;
+  }
+  if (E.tool === 'dust' || E.tool === 'stain' || E.tool === 'ai') {
+    const sel = E.tool === 'ai' && E.aiPend ? E.aiPend.sel : new Uint8Array(E.W * E.H);   // 모아서 지우기: 칠한 곳을 이어서 모음
+    E.op = { kind: 'dust', tool: E.tool, sel, last: p, pts: [p.x, p.y], bx0: E.W, by0: E.H, bx1: 0, by1: 0 };
     dustDab(p); requestDraw(); return;
   }
   if (E.tool === 'heal') {
@@ -861,6 +1118,7 @@ cv.addEventListener('pointermove', e => {
   const op = E.op;
   if (!op) { cv.style.cursor = cursorFor(); requestDraw(); return; }
   if (op.kind === 'crop') { cropMove(op, p); requestDraw(); return; }
+  if (op.kind === 'persp') { E.persp.q[op.k] = { x: Math.max(0, Math.min(E.W, p.x)), y: Math.max(0, Math.min(E.H, p.y)) }; requestDraw(); return; }
   if (op.kind === 'dust') {
     const R = brushR(), step = Math.max(1, R * 0.25), dx = p.x - op.last.x, dy = p.y - op.last.y, dist = Math.hypot(dx, dy);
     if (dist >= step) { const n = Math.floor(dist / step); for (let k = 1; k <= n; k++) dustDab({ x: op.last.x + dx * k / n, y: op.last.y + dy * k / n }); op.last = p; op.pts.push(p.x, p.y); }
@@ -894,7 +1152,7 @@ const endPointer = () => {
   const op = E.op; E.op = null;
   cv.style.cursor = cursorFor();
   if (!op) return;
-  if (op.kind === 'crop') { requestDraw(); return; }
+  if (op.kind === 'crop' || op.kind === 'persp') { requestDraw(); return; }
   if (op.kind === 'rvRect') {
     if (!E.review) return;
     if (!op.moved) {               // 클릭: 그 원 하나만 살리기 ↔ 다시 지우기
@@ -908,7 +1166,11 @@ const endPointer = () => {
     requestDraw(); return;
   }
   if (op.kind === 'dust') {
-    if (op.bx1 > op.bx0) (op.tool === 'stain' ? runStain : runDust)(op.sel, { x: op.bx0, y: op.by0, w: op.bx1 - op.bx0, h: op.by1 - op.by0 });
+    if (op.bx1 > op.bx0) {
+      const rect = { x: op.bx0, y: op.by0, w: op.bx1 - op.bx0, h: op.by1 - op.by0 };
+      if (op.tool === 'ai') aiStroke(op, rect);
+      else (op.tool === 'stain' ? runStain : runDust)(op.sel, rect);
+    }
     requestDraw(); return;
   }
   if (op.kind === 'spot') {
@@ -943,8 +1205,11 @@ const keyOf = e => { const c = e.code || ''; if (c.startsWith('Key')) return c.s
 
 /* ---------- 패널 ---------- */
 function setTool(t) {
+  if (t === 'heal') t = 'ai';
+  if (t === 'stain') t = 'auto';
   if (t === 'bg') t = CFG.lastBgSub || 'rect';
   if (t === 'crop' && E.tool !== 'crop') E.prevTool = E.tool;
+  if (t !== 'crop' && E.persp) { E.persp = null; $('#perspRow').hidden = true; }
   E.tool = t; E.active = t === 'heal' ? E.active : null;
   const top = topOf(t);
   if (BG_TOOLS.includes(t)) CFG.lastBgSub = t;
@@ -967,13 +1232,19 @@ function syncOpts() {
   $('#dustSize').value = CFG.dust.dust; $('#dustSizeVal').textContent = `지름 ${CFG.dust.dust * 2}px 이하`;
   $('#dustSens').value = CFG.dust.sens; $('#dustSensVal').textContent = CFG.dust.sens;
   $('#dustTexture').checked = CFG.dust.tex;
-  $('#stainBrush').value = CFG.stain.size; $('#stainBrushVal').textContent = px(CFG.stain.size);
   $('#stainScale').value = CFG.stain.scale; $('#stainScaleVal').textContent = `지름 ${stainS(CFG.stain.scale) * 2}px`;
-  $('#stainStr').value = CFG.stain.str; $('#stainStrVal').textContent = CFG.stain.str + '%';
-  $('#stainTex').checked = CFG.stain.tex; $('#stainFloor').checked = CFG.stain.floor;
+  $('#autoNoBox').checked = CFG.auto.noBox;
+  $('#dustAi').checked = CFG.dust.ai;
+  $('#autoDust').checked = CFG.auto.dust; $('#autoStain').checked = CFG.auto.stain; $('#autoAi').checked = CFG.auto.ai;
+  $('#autoDustSize').value = CFG.dust.dust; $('#autoDustSizeVal').textContent = `지름 ${CFG.dust.dust * 2}px 이하`;
+  $('#autoDustSens').value = CFG.dust.sens; $('#autoDustSensVal').textContent = CFG.dust.sens;
   $('#stainSens').value = CFG.stain.sens; $('#stainSensVal').textContent = CFG.stain.sens;
   document.querySelectorAll('#stainMode button').forEach(b => b.classList.toggle('on', b.dataset.v === CFG.stain.mode));
-  $('#healSize').value = vOf(E.lastR); $('#healSizeVal').textContent = `지름 ${Math.round(E.lastR * 2)}px`;
+  $('#aiBrush').value = CFG.ai.size; $('#aiBrushVal').textContent = px(CFG.ai.size);
+  $('#aiInstant').checked = CFG.ai.instant;
+  $('#aiPendRow').hidden = CFG.ai.instant && !E.aiPend;
+  $('#aiRun').disabled = $('#aiClear').disabled = !E.aiPend;
+  $('#aiPendInfo').textContent = E.aiPend ? `칠한 곳 ${E.aiPend.paths.length}번 — 아래 버튼(Enter)으로 한꺼번에 지워요` : '칠한 곳이 없어요';
   const b = CFG[E.tool === 'erase' ? 'erase' : 'keep'];
   $('#bgBrush').value = b.size; $('#bgBrushVal').textContent = px(b.size);
   $('#bgHard').value = b.hard; $('#bgHardVal').textContent = b.hard + '%';
@@ -981,27 +1252,35 @@ function syncOpts() {
 }
 const brushCfg = () => CFG[E.tool === 'erase' ? 'erase' : 'keep'];
 $('#dustBrush').oninput = e => { if (!E) return; CFG.dust.size = +e.target.value; saveCfg(); syncOpts(); requestDraw(); };
-$('#dustSize').oninput = e => { if (!E) return; CFG.dust.dust = +e.target.value; saveCfg(); syncOpts(); };
-$('#dustSens').oninput = e => { if (!E) return; CFG.dust.sens = +e.target.value; saveCfg(); syncOpts(); };
+$('#dustSize').oninput = e => { if (!E) return; CFG.dust.dust = +e.target.value; saveCfg(); syncOpts(); showSizePreview('dust'); };
+$('#dustSens').oninput = e => { if (!E) return; CFG.dust.sens = +e.target.value; saveCfg(); syncOpts(); showSizePreview('dust'); };
 $('#dustTexture').onchange = e => { CFG.dust.tex = e.target.checked; saveCfg(); };
-$('#stainBrush').oninput = e => { if (!E) return; CFG.stain.size = +e.target.value; saveCfg(); syncOpts(); requestDraw(); };
-$('#stainScale').oninput = e => { if (!E) return; CFG.stain.scale = +e.target.value; saveCfg(); syncOpts(); };
-$('#stainStr').oninput = e => { if (!E) return; CFG.stain.str = +e.target.value; saveCfg(); syncOpts(); };
-$('#stainSens').oninput = e => { if (!E) return; CFG.stain.sens = +e.target.value; saveCfg(); syncOpts(); };
-$('#stainTex').onchange = e => { CFG.stain.tex = e.target.checked; saveCfg(); };
-$('#stainFloor').onchange = e => { CFG.stain.floor = e.target.checked; saveCfg(); };
+$('#stainScale').oninput = e => { if (!E) return; CFG.stain.scale = +e.target.value; saveCfg(); syncOpts(); showSizePreview('stain'); };
+$('#stainSens').oninput = e => { if (!E) return; CFG.stain.sens = +e.target.value; saveCfg(); syncOpts(); showSizePreview('stain'); };
+$('#dustAi').onchange = e => { CFG.dust.ai = e.target.checked; saveCfg(); };
+$('#autoDust').onchange = e => { CFG.auto.dust = e.target.checked; saveCfg(); };
+$('#autoStain').onchange = e => { CFG.auto.stain = e.target.checked; saveCfg(); };
+$('#autoAi').onchange = e => { CFG.auto.ai = e.target.checked; saveCfg(); };
+$('#autoDustSize').oninput = e => { if (!E) return; CFG.dust.dust = +e.target.value; saveCfg(); syncOpts(); showSizePreview('dust'); };
+$('#autoDustSens').oninput = e => { if (!E) return; CFG.dust.sens = +e.target.value; saveCfg(); syncOpts(); showSizePreview('dust'); };
+$('#btnAutoAll').onclick = () => autoAll();
+for (const [id, k] of [['autoDustSize', 'dust'], ['autoDustSens', 'dust'], ['dustSize', 'dust'], ['dustSens', 'dust'], ['stainScale', 'stain'], ['stainSens', 'stain']]) {
+  $('#' + id).addEventListener('pointerdown', () => showSizePreview(k));
+  $('#' + id).addEventListener('pointerenter', () => showSizePreview(k));
+}
+$('#edHelp').onclick = () => { $('#helpModal').hidden = false; };
+$('#edBusyStop').onclick = () => { if (E) E.aiStop = true; $('#edBusyStop').disabled = true; };
+$('#autoNoBox').onchange = e => { CFG.auto.noBox = e.target.checked; saveCfg(); };
 document.querySelectorAll('#stainMode button').forEach(b => b.onclick = () => { if (!E) return; CFG.stain.mode = b.dataset.v; saveCfg(); syncOpts(); });
-$('#healSize').oninput = e => { if (!E) return; CFG.heal.size = +e.target.value; E.lastR = rOf(CFG.heal.size); saveCfg(); syncOpts(); requestDraw(); };
+$('#aiBrush').oninput = e => { if (!E) return; CFG.ai.size = +e.target.value; saveCfg(); syncOpts(); requestDraw(); };
+$('#aiInstant').onchange = e => { CFG.ai.instant = e.target.checked; saveCfg(); syncOpts(); };
+$('#aiRun').onclick = () => aiRunPending();
+$('#aiClear').onclick = () => aiClearPending();
 $('#bgBrush').oninput = e => { if (!E) return; brushCfg().size = +e.target.value; saveCfg(); syncOpts(); requestDraw(); };
 $('#bgHard').oninput = e => { if (!E) return; brushCfg().hard = +e.target.value; saveCfg(); syncOpts(); };
 $('#bgSmart').onchange = e => { if (!E) return; brushCfg().smart = e.target.checked; saveCfg(); };
 document.querySelectorAll('#mainTools button').forEach(b => b.onclick = () => E && setTool(b.dataset.top));
 document.querySelectorAll('#subTools button').forEach(b => b.onclick = () => E && setTool(b.dataset.tool));
-$('#btnHealUndo').onclick = () => {
-  if (!E) return;
-  if (E.active && E.undo[E.undo.length - 1] === E.active.entry) { undo(); E.redo.pop(); updateButtons(); }
-  else ui.toast('취소할 최근 먼지 제거가 없어요');
-};
 $('#panFit').onclick = () => E && fit();
 $('#pan100').onclick = () => zoomCenter(1);
 $('#pan200').onclick = () => zoomCenter(2);
@@ -1085,7 +1364,9 @@ async function makeResult() {
 }
 
 document.addEventListener('keydown', e => {
-  if (!E || $('#editor').hidden || !$('#dialog').hidden) return;
+  if (!E || $('#editor').hidden || !$('#dialog').hidden || isBusy()) return;
+  if (e.key === 'F1') { e.preventDefault(); $('#helpModal').hidden = !$('#helpModal').hidden; return; }
+  if (!$('#helpModal').hidden) { if (e.key === 'Escape') $('#helpModal').hidden = true; return; }
   if (e.target.tagName === 'INPUT' && e.target.type !== 'range' && e.target.type !== 'checkbox') return;
   const k = keyOf(e);
   if (E.review) {
@@ -1108,17 +1389,20 @@ document.addEventListener('keydown', e => {
   if (e.ctrlKey || e.metaKey || e.altKey) return;
   if (k === 'c') { setTool('crop'); return; }
   if (k === 'd') { setTool('dust'); return; }
-  if (k === 's') { setTool('stain'); return; }
+  if (k === 's') { setTool('auto'); return; }
+  if (k === 'a') { setTool('ai'); return; }
+  if (e.key === 'Enter' && E.tool === 'ai' && E.aiPend) { e.preventDefault(); aiRunPending(); return; }
   if (k === 'v') { toggleSplit(); return; }
   if (k === 'g') { setTool('bg'); return; }
-  if (e.key === 'Enter' && E.tool === 'crop') { applyGeom(); return; }
+  if (e.key === 'Enter' && E.tool === 'crop') { if (E.persp) applyPersp(); else applyGeom(); return; }
   if (k === 'l') setTool('lassoErase'); else if (k === 'k') setTool('lassoKeep'); else
-  if (k === 'h') setTool('heal'); else if (k === 'b') setTool('keep'); else if (k === 'e') setTool('erase'); else if (k === 'r') setTool('rect');
+  if (k === 'h') setTool('ai'); else if (k === 'b') setTool('keep'); else if (k === 'e') setTool('erase'); else if (k === 'r') setTool('rect');
   else if (k === 'f') fit(); else if (k === '1') zoomCenter(1);
   else if (k === '[' || k === ']') {
     const d = k === ']' ? 5 : -5, cl = v => Math.max(1, Math.min(100, v + d));
     if (E.tool === 'dust') CFG.dust.size = cl(CFG.dust.size);
     else if (E.tool === 'stain') CFG.stain.size = cl(CFG.stain.size);
+    else if (E.tool === 'ai') CFG.ai.size = cl(CFG.ai.size);
     else if (E.tool === 'keep' || E.tool === 'erase') CFG[E.tool].size = cl(CFG[E.tool].size);
     else if (E.tool === 'heal') { CFG.heal.size = cl(vOf(E.lastR)); E.lastR = rOf(CFG.heal.size); }
     saveCfg(); syncOpts(); requestDraw();

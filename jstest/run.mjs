@@ -1,6 +1,8 @@
 // 이미지 처리 테스트: node jstest/run.mjs
 import { stainCore, stainSpots } from '../web/stain.js';
 import { healSpot, setSpot, minmax, minmaxNaive, boxFilter, _solveMembrane } from '../web/imgproc.js';
+import { planWindows, prepWindow, compositeWindow, N as LN } from '../web/lama.js';
+import { rectToQuad, warp, findQuad, outSize, quadOk, findQuadEdges, edgePrep, scoreQuad } from '../web/persp.js';
 let fail = 0;
 const ok = (name, cond, info = '') => { console.log((cond ? 'PASS ' : 'FAIL ') + name + (info ? ' — ' + info : '')); if (!cond) fail++; };
 let seed = 7; const rnd = () => (seed = (seed * 1103515245 + 12345) & 0x7fffffff) / 0x7fffffff;
@@ -111,6 +113,83 @@ function stats(buf, clean, wgt) {
     let e = 0; for (let j = 0; j < n; j++) if (cls[j] === 1) for (let c = 0; c < 3; c++) e = Math.max(e, Math.abs(D[j * 3 + c] - ex[j * 3 + c]));
     ok(`먼지 제거 경계 잇기 = 정확한 답 (반지름 ${r})`, e < 0.1, `최대 차이 ${e.toFixed(3)}, ${ms.toFixed(0)}ms`);
   }
+}
+
+// AI 지우개(LaMa) 준비·붙이기: 창 나누기, 원래 크기 그대로 넣기, 칠한 곳 밖은 안 바뀜, 줄였다 키워도 자리가 맞음
+{
+  const W2 = 3024, H2 = 2016, buf = new Uint8ClampedArray(W2 * H2 * 4);
+  for (let y = 0; y < H2; y++) for (let x = 0; x < W2; x++) { const i = (y * W2 + x) * 4; buf[i] = (x * 7 + y * 3) & 255; buf[i + 1] = (x ^ y) & 255; buf[i + 2] = (x * y) & 255; buf[i + 3] = 255; }
+  const sel = new Uint8Array(W2 * H2);
+  const disc = (cx, cy, r) => { for (let y = cy - r; y <= cy + r; y++) for (let x = cx - r; x <= cx + r; x++) if ((x - cx) ** 2 + (y - cy) ** 2 <= r * r) sel[y * W2 + x] = 255; };
+  disc(500, 600, 12); disc(560, 640, 8); disc(2500, 1500, 10);          // 가까운 둘 + 먼 하나
+  const rect = { x: 480, y: 580, w: 2040, h: 940 };
+  const plan = planWindows(sel, W2, H2, rect);
+  ok('AI 지우개: 가까운 먼지는 한 창, 먼 먼지는 따로', plan.wins.length === 2 && plan.wins.every(w => w.native), JSON.stringify(plan.wins.map(w => [w.x0, w.y0, w.w, w.h])));
+  const w0 = plan.wins.find(w => w.hole.x < 1000);
+  ok('AI 지우개: 창이 먼지를 가운데쯤 품음', w0.x0 < 500 - 128 && w0.x0 + LN > 560 + 128 && w0.y0 < 600 - 128 && w0.y0 + LN > 640 + 128);
+  const { img, mask } = prepWindow(buf, W2, sel, w0, plan);
+  let same = true, mcnt = 0;
+  for (let y = 0; y < LN; y += 7) for (let x = 0; x < LN; x += 5) { const i = ((y + w0.y0) * W2 + x + w0.x0) * 4; if (Math.abs(img[y * LN + x] * 255 - buf[i]) > 1e-3 || Math.abs(img[2 * LN * LN + y * LN + x] * 255 - buf[i + 2]) > 1e-3) same = false; }
+  for (let i = 0; i < mask.length; i++) mcnt += mask[i];
+  const area = Math.PI * (12 * 12 + 8 * 8);
+  ok('AI 지우개: 작은 먼지는 원래 화질 그대로 넣음', same);
+  ok('AI 지우개: 지울 곳 = 칠한 곳 + 가장자리 3px', mcnt > area * 1.3 && mcnt < area * 2.6, `${mcnt} vs ${area.toFixed(0)}`);
+  const orig = buf.slice(), out = new Float32Array(3 * LN * LN).fill(200);
+  compositeWindow(buf, W2, w0, out, plan);
+  let outside = 0, inside = 0;
+  for (let y = 0; y < H2; y += 1) for (let x = 400; x < 700; x++) {
+    const k = y * W2 + x, i = k * 4, dd = Math.min((x - 500) ** 2 + (y - 600) ** 2 - 15.5 ** 2, (x - 560) ** 2 + (y - 640) ** 2 - 11.5 ** 2);
+    if (dd > 0 && (buf[i] !== orig[i] || buf[i + 1] !== orig[i + 1])) outside++;
+    if (sel[k] && buf[i] !== 200) inside++;
+  }
+  ok('AI 지우개: 칠한 곳 밖(가장자리 너머)은 한 픽셀도 안 바뀜', outside === 0, `${outside}`);
+  ok('AI 지우개: 칠한 곳은 AI 결과로 채움', inside === 0, `${inside}`);
+  // 넓게 칠함 → 줄여 넣고 키움. AI가 그대로 돌려준다고 치면(출력=입력) 원래 사진과 거의 같아야 함 (자리 어긋남 없음)
+  const sel2 = new Uint8Array(W2 * H2); for (let y = 900; y < 1500; y++) for (let x = 1200; x < 1260; x++) sel2[y * W2 + x] = 255;
+  const smooth = new Uint8ClampedArray(W2 * H2 * 4);
+  for (let y = 0; y < H2; y++) for (let x = 0; x < W2; x++) { const i = (y * W2 + x) * 4; smooth[i] = 128 + 100 * Math.sin(x / 40); smooth[i + 1] = 128 + 100 * Math.cos(y / 50); smooth[i + 2] = 90; smooth[i + 3] = 255; }
+  const p2 = planWindows(sel2, W2, H2, { x: 1200, y: 900, w: 60, h: 600 });
+  const wb = p2.wins[0], pr = prepWindow(smooth, W2, sel2, wb, p2), id = new Float32Array(3 * LN * LN);
+  for (let i = 0; i < id.length; i++) id[i] = pr.img[i] * 255;
+  const before2 = smooth.slice(); compositeWindow(smooth, W2, wb, id, p2);
+  let me = 0, n2 = 0; for (let y = 900; y < 1500; y++) for (let x = 1200; x < 1260; x++) { const i = (y * W2 + x) * 4; me += Math.abs(smooth[i] - before2[i]) + Math.abs(smooth[i + 1] - before2[i + 1]); n2 += 2; }
+  ok('AI 지우개: 넓게 칠한 곳은 줄여 넣고 제자리에 키워 붙임', p2.wins.length === 1 && !wb.native && wb.w > 600 && me / n2 < 2.5, `창 ${wb.w}×${wb.h}, 평균 차이 ${(me / n2).toFixed(2)}`);
+}
+
+// 반듯하게 펴기: 비스듬한 박스 영역에서 네 모서리 찾기, 펴기 변환이 네 점을 정확히 직사각형으로
+{
+  const W3 = 1200, H3 = 900, Q = [{ x: 130, y: 95 }, { x: 1080, y: 160 }, { x: 1040, y: 820 }, { x: 90, y: 760 }];
+  const inside = (x, y) => { for (let i = 0; i < 4; i++) { const a = Q[i], b = Q[(i + 1) % 4]; if ((b.x - a.x) * (y - a.y) - (b.y - a.y) * (x - a.x) < 0) return false; } return true; };
+  const mask = new Uint8Array(W3 * H3); for (let y = 0; y < H3; y++) for (let x = 0; x < W3; x++) if (inside(x, y)) mask[y * W3 + x] = 255;
+  for (let y = 95; y < 130; y++) for (let x = 1050; x < 1090; x++) mask[y * W3 + x] = 0;   // 모서리 하나는 살짝 깎임(그림자 등)
+  const q = findQuad(mask, W3, H3);
+  const err = q ? Math.max(...q.map((p, i) => Math.hypot(p.x - Q[i].x, p.y - Q[i].y))) : 1e9;
+  ok('펴기: AI 영역에서 네 모서리 찾기', err < 12, q ? `최대 ${err.toFixed(1)}px` : '못 찾음');
+  ok('펴기: 이상한 점은 거절', !quadOk([{ x: 0, y: 0 }, { x: 10, y: 0 }, { x: 0, y: 10 }, { x: 10, y: 10 }], W3, H3) && quadOk(Q, W3, H3));
+  const m = rectToQuad(400, 300, Q), map = (u, v) => { const z = m[6] * u + m[7] * v + 1; return [(m[0] * u + m[1] * v + m[2]) / z, (m[3] * u + m[4] * v + m[5]) / z]; };
+  const cs = [[0, 0], [400, 0], [400, 300], [0, 300]].map(([u, v], i) => Math.hypot(map(u, v)[0] - Q[i].x, map(u, v)[1] - Q[i].y));
+  ok('펴기: 직사각형 모서리 → 사진 속 네 점', Math.max(...cs) < 1e-6);
+  const img = new Uint8ClampedArray(W3 * H3 * 4); for (let i = 0; i < W3 * H3; i++) { img[i * 4] = (i % W3) / W3 * 255; img[i * 4 + 1] = Math.floor(i / W3) / H3 * 255; img[i * 4 + 3] = 255; }
+  const sz = outSize(Q, W3, H3), out = warp(img, W3, H3, 4, Q, sz.w, sz.h);
+  const [ex, ey] = (() => { const mm = rectToQuad(sz.w, sz.h, Q), u = sz.w / 2 + 0.5, v = sz.h / 2 + 0.5, z = mm[6] * u + mm[7] * v + 1; return [(mm[0] * u + mm[1] * v + mm[2]) / z - 0.5, (mm[3] * u + mm[4] * v + mm[5]) / z - 0.5]; })();
+  const o = ((sz.h / 2 | 0) * sz.w + (sz.w / 2 | 0)) * 4;
+  ok('펴기: 펼친 사진의 가운데 = 원래 사진의 그 자리', Math.abs(out[o] - ex / W3 * 255) < 2 && Math.abs(out[o + 1] - ey / H3 * 255) < 2, `크기 ${sz.w}×${sz.h}`);
+}
+
+// 펴기: 테두리 직선으로 박스 찾기 (안에 무늬가 많고, 위쪽 모서리가 기울어진 박스 사진)
+{
+  const W4 = 2000, H4 = 1500, Q = [{ x: 60, y: 160 }, { x: 1950, y: 110 }, { x: 1975, y: 1440 }, { x: 40, y: 1420 }];
+  const inside = (x, y) => { for (let i = 0; i < 4; i++) { const a = Q[i], b = Q[(i + 1) % 4]; if ((b.x - a.x) * (y - a.y) - (b.y - a.y) * (x - a.x) < 0) return false; } return true; };
+  const im = new Uint8ClampedArray(W4 * H4 * 4);
+  for (let y = 0; y < H4; y++) for (let x = 0; x < W4; x++) {
+    const i = (y * W4 + x) * 4, inn = inside(x, y);
+    const v = inn ? 90 + 70 * Math.sin(x / 37) * Math.cos(y / 53) + (((x >> 5) ^ (y >> 6)) & 1) * 40 : 225 + rnd() * 8;
+    im[i] = im[i + 1] = im[i + 2] = v; im[i + 3] = 255;
+  }
+  const r = findQuadEdges(im, W4, H4), e = r ? Math.max(...r.q.map((p, i) => Math.hypot(p.x - Q[i].x, p.y - Q[i].y))) : 1e9;
+  ok('펴기: 테두리 직선으로 박스 네 모서리 찾기', e < 20, r ? `최대 ${e.toFixed(1)}px, 점수 ${r.score.toFixed(2)}` : '못 찾음');
+  const P = edgePrep(im, W4, H4), bad = [{ x: 400, y: 400 }, { x: 1500, y: 380 }, { x: 1600, y: 1200 }, { x: 300, y: 1100 }];
+  ok('펴기: 엉뚱한 네 점은 점수가 낮음', scoreQuad(P, bad) < scoreQuad(P, Q) * 0.6, `${scoreQuad(P, bad).toFixed(2)} vs ${scoreQuad(P, Q).toFixed(2)}`);
 }
 console.log(fail ? `\n실패 ${fail}개` : '\n모두 통과');
 process.exit(fail ? 1 : 0);

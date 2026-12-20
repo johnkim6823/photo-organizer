@@ -117,8 +117,10 @@ header h1{font-size:16px;margin:0}
 .ocard img{width:100%;height:100%;object-fit:cover;display:block;pointer-events:none}
 .ocard .n{position:absolute;top:4px;left:4px;min-width:22px;height:22px;border-radius:11px;background:var(--blue);color:#fff;font-weight:700;font-size:12px;display:flex;align-items:center;justify-content:center;padding:0 5px;border:1.5px solid #fff}
 .ocard.cover .n{background:var(--blue-dark)}
-.ocard .x{position:absolute;top:3px;right:3px;width:20px;height:20px;border-radius:50%;border:none;background:rgba(255,255,255,.92);padding:0;font-size:11px;display:none;align-items:center;justify-content:center;color:var(--text)}
+.ocard .x{position:absolute;top:3px;right:3px;width:26px;height:26px;border-radius:50%;border:2px solid #fff;background:#e5483b;padding:0;font-size:13px;font-weight:800;line-height:1;display:none;align-items:center;justify-content:center;color:#fff;cursor:pointer;box-shadow:0 1px 4px rgba(0,0,0,.4);transition:transform .1s,background .1s}
 .ocard:hover .x{display:flex}
+.ocard .x:hover{background:#c42b1c;transform:scale(1.18)}
+.ocard .x:active{background:#9b1c10;transform:scale(1.05)}
 .ocard.placeholder{border:2px dashed var(--blue);background:var(--blue-soft)}
 .ocard.placeholder *{visibility:hidden}
 .dragGhost{position:fixed;pointer-events:none;z-index:1000;opacity:.92;transform:rotate(2deg);box-shadow:0 10px 30px rgba(0,0,0,.25)}
@@ -182,13 +184,14 @@ header h1{font-size:16px;margin:0}
 .summary .big{font-size:18px;font-weight:700;text-align:right}
 .summary .big.blue{color:var(--blue)}.summary .big.orange{color:var(--text)}.summary .big.green{color:var(--green)}
 .names label{display:flex;flex-direction:column;gap:4px;font-size:12.5px;color:var(--sub)}
-.names input{width:250px}
+.names input{width:230px}
 .planBox{max-height:38vh;overflow:auto;border:1px solid var(--line);border-radius:8px;display:inline-block;margin-top:8px}
 #planTable{border-collapse:collapse;font-size:12.5px}
 #planTable td,#planTable th{border-bottom:1px solid var(--line);padding:4px 10px;text-align:left;white-space:nowrap}
 #planTable th{background:var(--bg);position:sticky;top:0}
 #planTable .sel{color:var(--blue);font-weight:600}
 #planTable .unsel{color:#a5530b}
+#planTable .orig{color:var(--green)}
 #saveMsg{font-size:13.5px;line-height:1.7;margin-top:8px}
 .ok{color:var(--green);font-weight:600}
 .err{color:var(--red)}
@@ -308,8 +311,9 @@ button.close:hover, button.vClose:hover, #edCancel:hover, #btnQuit:hover, #btnQu
 .mainTools button{position:relative;background:#fff;border:1px solid #d4d4d4;box-shadow:0 1px 2px rgba(0,0,0,.10);transition:box-shadow .12s,transform .12s,background .12s;padding-left:14px}
 .mainTools button::before{content:"";position:absolute;left:0;top:0;bottom:0;width:5px;border-radius:6px 0 0 6px;background:var(--tc,#9aa4b2)}
 .mainTools button[data-top=dust]{--tc:#e0a100}
-.mainTools button[data-top=heal]{--tc:#2e9d6a}
+.mainTools button[data-top=auto]{--tc:#2e9d6a}
 .mainTools button[data-top=stain]{--tc:#2f86c9}
+.mainTools button[data-top=ai]{--tc:#c2459a}
 .mainTools button[data-top=pan]{--tc:#7a8494}
 .mainTools button[data-top=crop]{--tc:#8a5cd6}
 .mainTools button[data-top=bg]{--tc:var(--blue)}
@@ -319,8 +323,9 @@ button.close:hover, button.vClose:hover, #edCancel:hover, #btnQuit:hover, #btnQu
 .mainTools button.on::after{content:"▶";position:absolute;right:-14px;top:50%;transform:translateY(-50%);color:var(--blue);font-size:12px}
 .optPanel{box-shadow:0 2px 6px rgba(0,0,0,.10),0 6px 18px rgba(0,0,0,.06);border:1px solid var(--blue-line);border-top:4px solid var(--tc,var(--blue))}
 .optPanel[data-opt=dust]{--tc:#e0a100}
-.optPanel[data-opt=heal]{--tc:#2e9d6a}
+.optPanel[data-opt=auto]{--tc:#2e9d6a}
 .optPanel[data-opt=stain]{--tc:#2f86c9}
+.optPanel[data-opt=ai]{--tc:#c2459a}
 .optPanel[data-opt=pan]{--tc:#7a8494}
 .optPanel[data-opt=crop]{--tc:#8a5cd6}
 .optPanel[data-opt=bg]{--tc:var(--blue)}
@@ -420,3 +425,51 @@ button.danger:hover{background:#a52314;border-color:#a52314;color:#fff}
 #edSplit.on{background:var(--blue);border-color:var(--blue);color:#fff;font-weight:700}
 #editor.reviewing #edSplit{pointer-events:none;opacity:.4}
 .optSep{height:1px;background:color-mix(in srgb,var(--tc) 35%,#fff);margin:12px 0 10px}
+
+/* 예전 방식 폴더 → 새 구조 */
+.legacyBox{background:var(--blue-soft);border:1px solid var(--blue-line);border-radius:6px;padding:12px 14px}
+.legacyBox .blockTitle{margin-bottom:4px}
+.legacyList{display:flex;flex-direction:column;gap:8px;margin-top:10px}
+.legacyRow{display:flex;align-items:center;gap:10px;flex-wrap:wrap;background:#fff;border:1px solid var(--blue-line);border-radius:4px;padding:8px 10px}
+.legacyRow .lp{font-weight:600}
+.legacyRow .lf{flex:1;min-width:200px;font-size:12.5px;color:var(--sub)}
+.legacyRow .done{color:var(--green);font-weight:600}
+.legacyBar{display:flex;flex-direction:column;gap:6px;padding:8px 10px;background:var(--blue-soft);border-bottom:1px solid var(--blue-line)}
+.legacyBar .row{display:flex;gap:6px;flex-wrap:wrap}
+.folder .lgTag{font-size:10.5px;color:var(--blue-dark);background:var(--blue-soft);border:1px solid var(--blue-line);border-radius:3px;padding:0 4px;margin-left:4px;white-space:nowrap}
+.convList{margin:8px 0 10px;padding-left:18px;max-height:260px;overflow:auto;line-height:1.7}
+
+#edBusyStop{margin-top:10px;pointer-events:auto}
+.optBody .sliders + .sliders{margin-top:6px}
+
+/* 짧은 개조식 설명 */
+.tips{margin:4px 0 6px;padding-left:16px;font-size:12.5px;color:var(--sub);line-height:1.55}
+.tips li{margin:1px 0}
+.cRed{color:#e01e1e}.cBlue{color:#1c7fe0}.cGreen{color:#13994d}
+.reviewBar .rvBlue{color:#1c7fe0;font-weight:700;border:2px solid #3aa0ff;border-radius:999px;padding:0 6px}
+/* 설명서 */
+.helpSheet{width:min(1100px,94vw)}
+.helpGrid{display:grid;grid-template-columns:repeat(auto-fill,minmax(320px,1fr));gap:12px}
+.helpGrid section{border:1px solid var(--blue-line);border-radius:8px;padding:10px 14px;background:var(--blue-tint)}
+.helpGrid h3{margin:2px 0 6px;font-size:14.5px}
+.helpGrid ul{margin:0;padding-left:18px;line-height:1.65;font-size:13px}
+/* 인스타 미리보기: PC 화면 (사진 크게 + 오른쪽 글 칸) */
+#igModal .sheet{max-width:98vw}
+#igView{margin-left:10px;vertical-align:middle;font-size:13px}
+#igLayout.pc{align-items:stretch}
+#igLayout.pc .phone{width:auto;display:grid;grid-template-columns:auto 340px;grid-template-rows:auto auto 1fr;grid-template-areas:"stage top" "stage icons" "stage cap";border-radius:6px;padding:0;overflow:hidden;background:#fff}
+#igLayout.pc .ig-stage{grid-area:stage;background:#000}
+#igLayout.pc .ig-top{grid-area:top;padding:14px 14px;border-bottom:1px solid #efefef}
+#igLayout.pc .ig-icons{grid-area:icons;padding:12px 14px;border-bottom:1px solid #efefef}
+#igLayout.pc .ig-cap{grid-area:cap;padding:12px 14px;font-size:14px}
+#igLayout.pc .ig-arrow{width:34px;height:34px;font-size:18px}
+#igLayout.pc .ig-side{max-height:calc(100vh - 150px);overflow:auto}
+
+/* 폴더 끌어다 놓기 */
+.dropHint{font-size:12.5px;color:var(--sub);margin:-2px 0 8px}
+#dropOverlay{position:fixed;inset:0;z-index:9999;background:rgba(20,120,90,.18);display:flex;align-items:center;justify-content:center;pointer-events:none}
+#dropOverlay[hidden]{display:none}
+#dropOverlay div{border:3px dashed var(--blue);background:#fff;border-radius:14px;padding:26px 40px;font-size:20px;font-weight:700;color:var(--blue)}
+
+#rvTime{font-size:12px;color:var(--sub);margin:2px 0 4px}
+#rvTime[hidden]{display:none}

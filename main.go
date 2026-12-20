@@ -27,15 +27,26 @@ var webRoot embed.FS
 
 const (
 	appID      = "gunpla-photo-tool"
-	appVersion = "2.0.0"
+	appVersion = "2.7.0"
 	prefPort   = 38517
 )
 
 type Settings struct {
+	SelectedDir   string   `json:"selectedDir"`
 	UnselectedDir string   `json:"unselectedDir"`
 	BackupDir     string   `json:"backupDir"`
 	Recent        []string `json:"recent"`
+	StartDir      string   `json:"startDir"` // 처음 화면에서 시작할 폴더 (비면 가장 최근에 연 폴더)
+	Layout        int      `json:"layout"`   // 2: 고른 사진도 하위 폴더('선택된 사진')에 모으는 구조
 }
+
+// 기본 폴더 이름: 폴더 안을 '선택된 사진 / 미선택 사진 / 원본' 세 갈래로 정리
+const (
+	defSelDir   = "선택된 사진"
+	defUnselDir = "미선택 사진"
+	defBkDir    = "원본"
+	oldBkDir    = "보정 전 원본" // 예전 버전의 원본 보관 폴더 이름
+)
 
 type Server struct {
 	token    string
@@ -56,7 +67,7 @@ type Server struct {
 
 	thumbSem chan struct{}
 	edits    *EditStore
-	model    *ModelMgr
+	models   map[string]*ModelMgr
 	opMu     sync.Mutex
 }
 
@@ -130,17 +141,26 @@ func newServer(dataDir string) *Server {
 		thumbSem: make(chan struct{}, min(8, max(2, runtime.NumCPU()))),
 		lastZero: time.Now(),
 	}
-	s.settings = Settings{UnselectedDir: "미선택 사진", BackupDir: "보정 전 원본"}
+	s.settings = Settings{SelectedDir: defSelDir, UnselectedDir: defUnselDir, BackupDir: defBkDir} // Layout은 파일에 없으면 0
 	_ = readJSONFile(filepath.Join(dataDir, "settings.json"), &s.settings)
+	if s.settings.Layout < 2 { // 예전 설정: 기본 이름이던 '보정 전 원본'은 새 이름 '원본'으로
+		if s.settings.BackupDir == oldBkDir {
+			s.settings.BackupDir = defBkDir
+		}
+		s.settings.Layout = 2
+	}
+	if s.settings.SelectedDir == "" {
+		s.settings.SelectedDir = defSelDir
+	}
 	if s.settings.UnselectedDir == "" {
-		s.settings.UnselectedDir = "미선택 사진"
+		s.settings.UnselectedDir = defUnselDir
 	}
 	if s.settings.BackupDir == "" {
-		s.settings.BackupDir = "보정 전 원본"
+		s.settings.BackupDir = defBkDir
 	}
 	_ = readJSONFile(filepath.Join(dataDir, "drafts.json"), &s.drafts)
 	s.edits = newEditStore(filepath.Join(dataDir, "edits"))
-	s.model = newModelMgr(filepath.Join(dataDir, "models"))
+	s.models = newModels(filepath.Join(dataDir, "models"))
 	return s
 }
 
@@ -239,6 +259,11 @@ func (s *Server) routes() http.Handler {
 		"draft":          s.apiDraft,
 		"save":           s.apiSave,
 		"restore":        s.apiRestore,
+		"legacy":         s.apiLegacy,
+		"locate":         s.apiLocate,
+		"startdir":       s.apiStartDir,
+		"convert":        s.apiConvert,
+		"convert/undo":   s.apiConvertUndo,
 		"settings":       s.apiSettings,
 		"model":          s.apiModel,
 		"model/download": s.apiModelDownload,

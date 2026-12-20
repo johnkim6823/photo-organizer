@@ -106,7 +106,7 @@ func TestSaveRestoreRoundTrip(t *testing.T) {
 		t.Fatal(err)
 	}
 	got := listRel(t, f)
-	want := []string{"001_IMG_103.JPG", "002_IMG_101.JPG", "003_IMG_105.JPG", logName,
+	want := []string{"선택된 사진/001_IMG_103.JPG", "선택된 사진/002_IMG_101.JPG", "선택된 사진/003_IMG_105.JPG", logName,
 		"미선택 사진/002_IMG_102.JPG", "미선택 사진/004_IMG_104.JPG", "미선택 사진/006_IMG_106.JPG"}
 	sort.Strings(want)
 	if strings.Join(got, "|") != strings.Join(want, "|") {
@@ -116,19 +116,20 @@ func TestSaveRestoreRoundTrip(t *testing.T) {
 		t.Errorf("counts %v", res)
 	}
 	// 내용·수정시각 그대로
-	fi, _ := os.Stat(filepath.Join(f, "001_IMG_103.JPG"))
+	sd := filepath.Join(f, "선택된 사진")
+	fi, _ := os.Stat(filepath.Join(sd, "001_IMG_103.JPG"))
 	if fi.Size() != before["003_IMG_103.JPG"] || fi.ModTime().Year() != 2024 {
 		t.Error("content/mtime changed")
 	}
-	// 미선택에서 하나 다시 고르기 → 본 폴더로 돌아와야 함
+	// 미선택에서 하나 다시 고르기 → 선택된 사진 폴더로 와야 함
 	un := filepath.Join(f, "미선택 사진", "004_IMG_104.JPG")
-	sel := []string{filepath.Join(f, "001_IMG_103.JPG"), filepath.Join(f, "002_IMG_101.JPG"), filepath.Join(f, "003_IMG_105.JPG"), un}
+	sel := []string{filepath.Join(sd, "001_IMG_103.JPG"), filepath.Join(sd, "002_IMG_101.JPG"), filepath.Join(sd, "003_IMG_105.JPG"), un}
 	unsel := []string{filepath.Join(f, "미선택 사진", "002_IMG_102.JPG"), filepath.Join(f, "미선택 사진", "006_IMG_106.JPG")}
 	if _, err := s.doSave(saveReq{Folder: f, Selected: sel, Unselected: unsel}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := os.Stat(filepath.Join(f, "004_IMG_104.JPG")); err != nil {
-		t.Fatal("reselected file not back in main folder")
+	if _, err := os.Stat(filepath.Join(sd, "004_IMG_104.JPG")); err != nil {
+		t.Fatal("reselected file not in selected folder")
 	}
 	// 마지막 저장 되돌리기
 	if _, errs, err := s.doRestore(f); err != nil || len(errs) > 0 {
@@ -194,7 +195,7 @@ func TestEditApplyKeepsMetadataAndRestore(t *testing.T) {
 	if _, err := s.doSave(saveReq{Folder: f, Selected: []string{p[0], p[1]}}); err != nil {
 		t.Fatal(err)
 	}
-	final := filepath.Join(f, "001_IMG_101.JPG")
+	final := filepath.Join(f, "선택된 사진", "001_IMG_101.JPG")
 	info, err := readImageInfo(final)
 	if err != nil {
 		t.Fatal(err)
@@ -206,7 +207,7 @@ func TestEditApplyKeepsMetadataAndRestore(t *testing.T) {
 	if fi.ModTime().Year() != 2024 {
 		t.Error("edited file mtime not preserved")
 	}
-	if _, err := os.Stat(filepath.Join(f, "보정 전 원본", "IMG_101.JPG")); err != nil {
+	if _, err := os.Stat(filepath.Join(f, "원본", "IMG_101.JPG")); err != nil {
 		t.Error("backup missing")
 	}
 	if _, ok := s.edits.Get(p[0]); ok {
@@ -223,8 +224,10 @@ func TestEditApplyKeepsMetadataAndRestore(t *testing.T) {
 	if len(b) != len(o)+1 {
 		t.Error("original not restored")
 	}
-	if _, err := os.Stat(filepath.Join(f, "보정 전 원본")); err == nil {
-		t.Error("empty backup dir left behind")
+	for _, d := range []string{"원본", "선택된 사진"} {
+		if _, err := os.Stat(filepath.Join(f, d)); err == nil {
+			t.Errorf("empty %s dir left behind", d)
+		}
 	}
 }
 
@@ -275,7 +278,7 @@ func TestMultiLevelUndoAndLegacyLog(t *testing.T) {
 	if _, err := s.doSave(saveReq{Folder: f, Selected: []string{p[2], p[0]}, Unselected: []string{p[1]}}); err != nil {
 		t.Fatal(err)
 	}
-	cur := []string{filepath.Join(f, "001_IMG_103.JPG"), filepath.Join(f, "002_IMG_101.JPG")}
+	cur := []string{filepath.Join(f, "선택된 사진", "001_IMG_103.JPG"), filepath.Join(f, "선택된 사진", "002_IMG_101.JPG")}
 	if _, err := s.doSave(saveReq{Folder: f, Selected: []string{cur[1], cur[0]}, Unselected: []string{filepath.Join(f, "미선택 사진", "002_IMG_102.JPG")}}); err != nil {
 		t.Fatal(err)
 	}

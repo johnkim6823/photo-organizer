@@ -94,6 +94,9 @@ func (es *EditStore) Rekey(from, to string) {
 	es.mu.Lock()
 	defer es.mu.Unlock()
 	if e, ok := es.m[normKey(from)]; ok {
+		if old, ok := es.m[normKey(to)]; ok && old.File != e.File {
+			os.Remove(old.File) // 덮어쓰는 쪽(더 최근 보정)만 남김
+		}
 		delete(es.m, normKey(from))
 		e.Path = to
 		es.m[normKey(to)] = e

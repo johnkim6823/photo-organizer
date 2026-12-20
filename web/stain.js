@@ -38,7 +38,7 @@ function bgOf(x, m, w, h, S, mode) {
   return mode === 'dark' ? closeM(x, m, w, h, S) : mode === 'light' ? openM(x, m, w, h, S) : closeM(openM(x, m, w, h, S), m, w, h, S);
 }
 // 이진 팽창 (r칸)
-function dilate(b, w, h, r) {
+export function dilate(b, w, h, r) {
   const f = new Float32Array(w * h);
   for (let i = 0; i < f.length; i++) f[i] = b[i] ? 1 : 0;
   const o = boxFilter(f, w, h, r), out = new Uint8Array(w * h);
@@ -185,6 +185,7 @@ export function stainCore(buf, W, H, o) {
   }
   if (o.auto) for (let q = 0; q < n; q++) if (!flat[q]) { m[q] = 0; mW[q] = 0; }
   // 바닥만: 평평한 면 중 사진 아래쪽 끝과 이어진 곳 (박스 모서리·건프라로 끊긴 위쪽은 제외)
+  let floorQ = null;
   if (o.auto && o.floorOnly !== false && ry + rh >= H - 1) {
     const fl = new Uint8Array(n), st = [];
     const y0 = Math.max(0, qh - 1 - Math.max(1, Math.round(Sq * 0.5)));
@@ -196,10 +197,12 @@ export function stainCore(buf, W, H, o) {
       if (y > 0 && m[q - qw] && !fl[q - qw]) { fl[q - qw] = 1; st.push(q - qw); }
       if (y < qh - 1 && m[q + qw] && !fl[q + qw]) { fl[q + qw] = 1; st.push(q + qw); }
     }
+    if (o.floorHook) o.floorHook(fl, qw, qh, f);   // 박스 아래 모서리 위쪽 빼기 등
     // 아래 끝과 이어졌어도 아주 좁은 띠(박스 테두리 등)는 의미 없음 → 바닥 넓이가 작으면 전체 사용
     let cnt = 0; for (let q = 0; q < n; q++) if (fl[q]) cnt++;
-    if (cnt > n * 0.01) for (let q = 0; q < n; q++) if (!fl[q]) { m[q] = 0; mW[q] = 0; }
+    if (cnt > n * 0.01) { floorQ = fl; for (let q = 0; q < n; q++) if (!fl[q]) { m[q] = 0; mW[q] = 0; } }
   }
+  if (o.floorOut) return { floor: floorQ, qw, qh, f, rx, ry };
   let any = 0; for (let q = 0; q < n; q++) if (mW[q]) any++;
   if (!any) return none;
   const msS = blur2(m, qw, qh, rs), msB = blur2(m, qw, qh, rb);
@@ -410,4 +413,65 @@ export function stainSpots(buf, W, before, rr, res) {
     const x0 = rx + c.bx * f, y0 = ry + c.by * f, bw = c.bw * f, bh = c.bh * f, B = i * 4;
     return { x: x0 + bw / 2, y: y0 + bh / 2, r: Math.max(bw, bh) / 2, rx: bw / 2 + 6, ry: bh / 2 + 6, bx: bb[B], by: bb[B + 1], bw: bb[B + 2] - bb[B] + 1, bh: bb[B + 3] - bb[B + 1] + 1, px: P[i], after: A[i], keep: false, strength: c.mean };
   }).filter(sp => sp.px.length);
+}
+
+/* 박스 아래 모서리(가로로 길게 곧은 경계) 찾기 — G: 줄인 밝기, sb: 건프라(가린 곳 빼고 셈)
+   어두운 박스와 검은 매트처럼 차이가 작아도, 한 방향으로 곧게 이어진 경계는 잘 보임 */
+export function boxEdgeLine(G, qw, qh, sb) {
+  const gy = new Float32Array(qw * qh);
+  for (let y = 1; y < qh - 1; y++) for (let x = 0; x < qw; x++) gy[y * qw + x] = G[(y + 1) * qw + x] - G[(y - 1) * qw + x];
+  const cols = []; for (let x = 0; x < qw; x += 2) cols.push(x);
+  let best = null;
+  for (let ai = -8; ai <= 8; ai++) {
+    const tn = Math.tan(ai * 0.5 * Math.PI / 180);
+    for (let y0 = Math.round(qh * 0.3); y0 < qh - Math.round(qh * 0.04); y0++) {
+      let pos = 0, neg = 0, tot = 0;
+      for (const x of cols) {
+        const y = Math.round(y0 + tn * (x - qw / 2));
+        if (y < 2 || y >= qh - 2) continue;
+        if (sb && (sb[y * qw + x] || sb[(y - 2) * qw + x] || sb[(y + 2) * qw + x])) continue;   // 건프라가 가린 곳은 빼고
+        tot++;
+        let g = 0; for (let d = -1; d <= 1; d++) { const v = gy[(y + d) * qw + x]; if (Math.abs(v) > Math.abs(g)) g = v; }
+        if (g > 6) pos++; else if (g < -6) neg++;
+      }
+      if (tot < cols.length * 0.3) continue;
+      const sc = Math.max(pos, neg) / tot;
+      if (!best || sc > best.sc) best = { sc, y0, tn };
+    }
+  }
+  return best && best.sc >= 0.55 ? best : null;
+}
+
+/* 박스 아래 모서리로 바닥 자르기 판단. 맞으면 { lineY(x), sb(건프라 격자) }, 아니면 null
+   ① 곧은 가로 경계가 있고 ② 그 바로 아래는 바닥(평평한 면), 바로 위는 바닥이 아니고
+   ③ 위쪽 전체도 대부분 평평하지 않음(= 그림) 일 때만 */
+export function boxCut(buf, W, H, floor, qw, qh, f, subj) {
+  const n = qw * qh, G = new Float32Array(n), C = new Float32Array(n), sbS = new Float32Array(n);
+  for (let y = 0; y < H; y++) {
+    const qy = Math.min(qh - 1, (y / f) | 0) * qw;
+    for (let x = 0, i = y * W * 4; x < W; x++, i += 4) {
+      const q = qy + Math.min(qw - 1, (x / f) | 0);
+      G[q] += 0.299 * buf[i] + 0.587 * buf[i + 1] + 0.114 * buf[i + 2]; C[q]++;
+      if (subj) sbS[q] += subj[y * W + x];
+    }
+  }
+  const sb = subj ? new Uint8Array(n) : null;
+  for (let q = 0; q < n; q++) { G[q] /= C[q] || 1; if (sb) sb[q] = sbS[q] / (C[q] || 1) >= 0.15 * 255 ? 1 : 0; }   // 건프라는 넉넉히 (투명 부품 등 AI가 약하게 잡는 곳)
+  const L = boxEdgeLine(G, qw, qh, sb);
+  if (!L) return null;
+  const lineY = x => L.y0 + L.tn * (x - qw / 2);
+  const band = Math.max(6, Math.round(qh * 0.06));
+  let bN = 0, bF = 0, aN = 0, aF = 0, up = 0, upF = 0;
+  for (let y = 0; y < qh; y++) for (let x = 0; x < qw; x++) {
+    const q = y * qw + x; if (sb && sb[q]) continue;
+    const d = y - lineY(x);
+    if (d >= 2 && d < 2 + band) { bN++; if (floor[q]) bF++; }
+    else if (d <= -2 && d > -2 - band) { aN++; if (floor[q]) aF++; }
+    if (d < 0) { up++; if (floor[q]) upF++; }
+  }
+  const below = bN ? bF / bN : 0, above = aN ? aF / aN : 0;
+  if (below < 0.2) return null;              // 아래가 바닥이 아님 (가까이 찍은 사진의 건프라 등)
+  if (below - above < 0.1) return null;      // 위아래가 같은 면 (경계가 아님)
+  if (up && upF / up > 0.6) return null;     // 위쪽이 평평한 배경지·벽
+  return { lineY, sb };
 }
