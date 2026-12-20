@@ -15,7 +15,7 @@
 <section id="start" class="screen">
   <div class="startCard">
     <h1>📷 건프라 사진 정리 <span class="ver">v{{VERSION}}</span></h1>
-    <p class="lead">사진 폴더를 고르면 폴더마다 <b>선택된 사진</b>(게시할 사진, 1·2·3 번호) · <b>미선택 사진</b> · <b>원본</b>(보정 전 사진) 세 폴더로 정리해요.<br>먼지·얼룩 제거, 배경(검정/흰색) 보정도 할 수 있어요.</p>
+    <p class="lead">사진 폴더를 고르면 폴더마다 <b>선택된 사진</b>(게시할 사진, 1·2·3 번호) · <b>미선택 사진</b> · <b>원본</b>(보정 전 사진) 세 폴더로 정리해요.<br>먼지·얼룩 제거, 모자이크도 할 수 있어요.</p>
     <div id="legacyBox" class="block legacyBox" hidden>
       <div class="blockTitle">📦 예전 방식으로 정리된 폴더가 있어요</div>
       <div class="note">예전에는 고른 사진을 폴더 바로 아래에, 보정 전 사진을 '보정 전 원본'에 두었어요. 버튼 한 번이면 고른 사진은 <b>선택된 사진</b> 폴더로, '보정 전 원본'은 <b>원본</b> 폴더로 옮겨 새 구조로 맞춰요. 파일 이름·내용은 그대로이고 되돌릴 수 있어요.</div>
@@ -104,6 +104,8 @@
         <div class="listHead">
           <span class="note">사진을 <b>클릭</b>하면 위에 크게 보여요. <b>← →</b>로 넘기고 <b>Space</b>(또는 동그라미 클릭)로 고르면 <b>1, 2, 3…</b> 번호가 붙어요. 잘못 골랐으면 <b>Ctrl+Z</b>(되돌리기) / <b>Ctrl+Y</b>(다시 하기).</span>
           <span class="spacer"></span>
+          <button id="btnAddPhotos" class="small" title="사진 파일을 이 폴더에 복사해 넣어요. 탐색기에서 사진을 이 목록으로 끌어다 놓아도 돼요">＋ 사진 추가</button>
+          <input type="file" id="addPhotosInput" accept="image/*,.heic,.heif" multiple hidden>
           <label class="note">한 줄에</label>
           <select id="gridCols"><option>4</option><option>5</option><option selected>6</option><option>7</option><option>8</option><option>10</option><option>12</option></select>
           <label class="note">장</label>
@@ -264,7 +266,7 @@
           <button data-top="dust"><span class="ic">✨</span><span class="lb">먼지 자동 브러시</span><kbd>D</kbd></button>
           <button data-top="pan"><span class="ic">✋</span><span class="lb">이동</span><kbd>Space</kbd></button>
           <button data-top="crop"><span class="ic">⛶</span><span class="lb">자르기·회전·펴기</span><kbd>C</kbd></button>
-          <button data-top="bg"><span class="ic">🖼</span><span class="lb">배경 바꾸기</span><kbd>G</kbd></button>
+          <button data-top="bg"><span class="ic">🔲</span><span class="lb">모자이크</span><kbd>G</kbd></button>
         </div>
       </div>
 
@@ -359,23 +361,20 @@
       </div>
 
       <div class="optPanel" data-opt="bg" hidden>
-        <div class="optTitle">🖼 배경 바꾸기 설정</div>
+        <div class="optTitle">🔲 모자이크 설정</div>
         <div class="optBody">
-          <div class="optLabel"><span class="stepN">1</span>바꿀 배경색</div>
-          <div class="seg full" id="bgSeg">
-            <button data-bg="none" class="on">그대로</button>
-            <button data-bg="black">⬛ 검정</button>
-            <button data-bg="white">⬜ 흰색</button>
-          </div>
-          <div class="optLabel"><span class="stepN">2</span>피사체(건프라) 찾기</div>
-          <button id="btnAiAll" class="full aiBtn">✨ AI로 피사체 찾기 (사진 전체)</button>
-          <div class="optLabel"><span class="stepN">3</span>다듬기 도구</div>
+          <ul class="tips"><li><b>AI로 배경만</b>: 건프라는 두고 나머지를 한 번에 모자이크</li><li><b>칠하기</b>: 칠한 곳만 모자이크 · <b>지우기</b>: 칠한 곳 모자이크 없애기</li></ul>
+          <div class="optLabel"><span class="stepN">1</span>모자이크 크기</div>
+          <div class="sliders"><label><span class="lt">칸 크기 (작게 ↔ 크게) <b class="val" id="mosSizeVal"></b></span><input type="range" id="mosSize" min="1" max="100"></label></div>
+          <div class="optLabel"><span class="stepN">2</span>배경만 모자이크</div>
+          <button id="btnAiAll" class="full aiBtn">✨ AI로 배경만 모자이크 (사진 전체)</button>
+          <div class="optLabel"><span class="stepN">3</span>직접 칠하기</div>
           <div class="subTools" id="subTools">
+            <button data-tool="erase"><span>🔲</span>모자이크 칠하기<kbd>E</kbd></button>
+            <button data-tool="keep"><span>🧽</span>모자이크 지우기<kbd>B</kbd></button>
             <button data-tool="rect"><span>⬚</span>범위 AI<kbd>R</kbd></button>
-            <button data-tool="keep"><span>🖌</span>남기기<kbd>B</kbd></button>
-            <button data-tool="erase"><span>🧽</span>지우기<kbd>E</kbd></button>
-            <button data-tool="lassoErase"><span>✂️</span>올가미 지우기<kbd>L</kbd></button>
-            <button data-tool="lassoKeep"><span>➰</span>올가미 남기기<kbd>K</kbd></button>
+            <button data-tool="lassoErase"><span>✂️</span>올가미 모자이크<kbd>L</kbd></button>
+            <button data-tool="lassoKeep"><span>➰</span>올가미 지우기<kbd>K</kbd></button>
           </div>
           <div class="subOpt" id="subHelp"></div>
           <div class="sliders" id="bgBrushOpts" hidden>
@@ -387,9 +386,9 @@
           <div class="sliders">
             <label><span class="lt">경계 부드럽기</span><input type="range" id="edgeSoft" min="0" max="100" value="65"></label>
             <label><span class="lt">경계 줄이기 ↔ 늘리기</span><input type="range" id="edgeShift" min="-10" max="10" value="0"></label>
-            <label class="chk"><input type="checkbox" id="showMask"> 지워질 부분 빨갛게 보기</label>
+            <label class="chk"><input type="checkbox" id="showMask"> 모자이크 될 곳 빨갛게 보기</label>
           </div>
-          <button id="btnMaskClear" class="small">배경 선택 초기화</button>
+          <button id="btnMaskClear" class="small">모자이크 모두 없애기</button>
         </div>
       </div>
     </div>
@@ -419,7 +418,7 @@
   </div>
 </div>
 
-<div id="dropOverlay" hidden><div>📂 여기에 폴더를 놓으면 열어요</div></div>
+<div id="dropOverlay" hidden><div id="dropOverlayTxt">📂 여기에 폴더를 놓으면 열어요</div></div>
 
 <!-- 보정 도구 설명서 -->
 <div id="helpModal" class="overlay" hidden>
@@ -453,9 +452,10 @@
         <li>모서리 끌기 = 크기, 안쪽 끌기 = 위치, 비율 고르기(4:5 인스타 등)</li>
         <li>90° 회전 · 수평 맞추기 · 수직 맞추기(위·아래로 모인 세로선 펴기)</li>
         <li><b>📐 반듯하게 펴기</b>: AI로 모서리 찾기 → 분홍 점 4개 맞추기 → <b>Enter</b></li></ul></section>
-      <section><h3>🖼 배경 바꾸기 <kbd>G</kbd></h3><ul>
-        <li>AI로 건프라만 남기고 배경을 검정/흰색으로</li>
-        <li>범위 AI <kbd>R</kbd> · 남기기 <kbd>B</kbd> · 지우기 <kbd>E</kbd> · 올가미 <kbd>L</kbd>/<kbd>K</kbd></li></ul></section>
+      <section><h3>🔲 모자이크 <kbd>G</kbd></h3><ul>
+        <li><b>✨ AI로 배경만 모자이크</b>: 건프라는 두고 나머지를 한 번에</li>
+        <li><b>모자이크 칠하기</b> <kbd>E</kbd> · <b>지우기</b> <kbd>B</kbd> · 범위 AI <kbd>R</kbd> · 올가미 <kbd>L</kbd>/<kbd>K</kbd></li>
+        <li>칸 크기 슬라이더로 굵기 조절</li></ul></section>
       <section><h3>⌨️ 공통</h3><ul>
         <li>되돌리기 <kbd>Ctrl</kbd>+<kbd>Z</kbd> · 다시 하기 <kbd>Ctrl</kbd>+<kbd>Y</kbd></li>
         <li>나란히 보기 <kbd>V</kbd> · 원본 비교 <kbd>\</kbd>(누르는 동안)</li>

@@ -62,7 +62,11 @@ const esc = v => String(v ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': 
 
 /* ================= 시작 화면 ================= */
 let browsePath = null;
-async function boot() {
+// 방금 작업한 폴더 (처음 화면에서 맨 위로 보여 주고, 다시 열면 그 폴더부터)
+const LAST_KEY = 'gpt.lastFolder';
+const lastFolder = () => { try { return localStorage.getItem(LAST_KEY) || ''; } catch { return ''; } };
+const samePath = (a, b) => !!a && !!b && a.replace(/[\\/]+$/, '').toLowerCase() === b.replace(/[\\/]+$/, '').toLowerCase();
+async function boot(pin) {
   S.init = await api('init');
   const places = $('#placeList'); places.innerHTML = '';
   for (const p of S.init.places) {
@@ -77,11 +81,15 @@ async function boot() {
   }
   $('#btnNative').hidden = !S.init.nativePicker;
   const desk = S.init.places.find(p => p.name.startsWith('바탕화면')) || S.init.places[0];
-  if (S.init.start) browse(S.init.start); else if (desk) browse(desk.path);
+  pin ||= lastFolder();
+  // 시작 위치가 방금 작업한 폴더 그 자체면, 한 단계 위에서 그 폴더를 맨 위로 보여 줌
+  let start = S.init.start || desk?.path;
+  if (pin && (!start || samePath(start, pin))) { try { start = (await api('ls?path=' + enc(pin))).parent || start; } catch { /* 그대로 */ } }
+  if (start) browse(start, pin);
   LG.roots.clear(); renderLegacy();
   for (const p of S.init.recent) checkLegacy(p);
 }
-async function browse(p) {
+async function browse(p, pin = lastFolder()) {
   try {
     const r = await api('ls?path=' + enc(p));
     browsePath = r.path;
@@ -100,8 +108,11 @@ async function browse(p) {
       row.querySelector('.nm').textContent = d.name;
       row.querySelector('.cnt').innerHTML = (d.images ? `사진 <b>${d.images}</b>` : '') + (d.subs ? ` · 폴더 ${d.subs}` : '');
       row.onclick = e => { if (e.target.classList.contains('go')) openRoot(d.path); else browse(d.path); };
+      if (samePath(d.path, pin)) { row.classList.add('lastDir'); row.querySelector('.nm').insertAdjacentHTML('afterend', '<span class="lastTag">방금 작업한 폴더</span>'); }
       list.appendChild(row);
     }
+    const last = list.querySelector('.lastDir');
+    list.scrollTop = last ? last.offsetTop : 0;   // 방금 작업한 폴더가 목록 맨 위에 오게 (바로 아래가 다음 폴더)
   } catch (e) { toast(e.message); }
 }
 const goPath = () => { const v = $('#pathInput').value.trim().replace(/^"|"$/g, ''); if (v) browse(v); };
@@ -128,7 +139,10 @@ $('#btnSetStart').onclick = async () => {
   let depth = 0;
   const hasFiles = e => [...(e.dataTransfer?.types || [])].includes('Files');
   const show = v => { $('#dropOverlay').hidden = !v; };
-  document.addEventListener('dragenter', e => { if (!hasFiles(e) || !$('#editor').hidden) return; depth++; show(true); e.preventDefault(); });
+  document.addEventListener('dragenter', e => {
+    if (!hasFiles(e) || !$('#editor').hidden) return; depth++; show(true); e.preventDefault();
+    $('#dropOverlayTxt').textContent = !$('#work').hidden && S.cur ? `📷 사진은 '${basename(S.cur.path)}'에 추가하고, 폴더는 열어요` : '📂 여기에 폴더를 놓으면 열어요';
+  });
   document.addEventListener('dragleave', e => { if (!hasFiles(e)) return; if (--depth <= 0) { depth = 0; show(false); } });
   document.addEventListener('dragover', e => { if (hasFiles(e) && $('#editor').hidden) { e.preventDefault(); e.dataTransfer.dropEffect = 'copy'; } });
   const readNames = ent => new Promise(res => {
@@ -138,9 +152,12 @@ $('#btnSetStart').onclick = async () => {
   document.addEventListener('drop', async e => {
     if (!hasFiles(e) || !$('#editor').hidden) return;
     e.preventDefault(); depth = 0; show(false);
+    const dropped = [...e.dataTransfer.files];
     const items = [...e.dataTransfer.items].map(i => i.webkitGetAsEntry?.()).filter(Boolean);
-    if (!items.length) { toast('사진들이 든 폴더를 끌어다 놓아 주세요', 3000); return; }
     let ent = items.find(x => x.isDirectory), req;
+    // 작업 화면에 사진 파일을 놓으면 지금 폴더에 추가
+    if (!ent && !$('#work').hidden && S.cur && dropped.length) return addPhotos(dropped);
+    if (!items.length) { toast('사진들이 든 폴더를 끌어다 놓아 주세요', 3000); return; }
     if (ent) {
       const { files, dirs } = await readNames(ent);
       const imgs = files.filter(n => /\.(jpe?g|png|heic|webp)$/i.test(n));
@@ -166,6 +183,31 @@ $('#btnNative').onclick = async () => {
   catch (e) { toast(e.message, 4000); }
 };
 
+/* ================= 사진 추가: 지금 폴더에 사진 파일 복사 ================= */
+const IMG_RE = /\.(jpe?g|png|webp|heic|heif)$/i;
+async function addPhotos(files) {
+  const f = S.cur; if (!f || !f.data) return;
+  const imgs = files.filter(x => IMG_RE.test(x.name));
+  if (!imgs.length) return toast('사진 파일(jpg·png·heic·webp)만 넣을 수 있어요', 3000);
+  const added = [], failed = [];
+  for (const [k, x] of imgs.entries()) {
+    toast(`사진 넣는 중… ${k + 1}/${imgs.length}`, 60000);
+    try {
+      const r = await api(`upload?dir=${enc(f.path)}&name=${enc(x.name)}&mtime=${x.lastModified || 0}`, { body: x });
+      added.push(r);
+    } catch (e) { failed.push(`${x.name} (${e.message})`); }
+  }
+  // 고른 순서는 그대로 두고 목록만 새로
+  const keep = f.data.sel.slice();
+  try { applyFolderData(f, await api('folder?path=' + enc(f.path))); } catch (e) { return toast(e.message, 4000); }
+  f.data.sel = keep.filter(p => f.data.items.has(p));
+  if (S.cur === f) { renderAll(); if (added[0]) setCurrent(added[0].path); }
+  renderFolders();
+  toast(`'${basename(f.path)}'에 사진 ${added.length}장을 넣었어요${added.some(a => a.name !== imgs.find(i => i.name === a.name)?.name) ? ' (같은 이름은 번호를 붙였어요)' : ''}${failed.length ? ` · 못 넣은 사진: ${failed.join(', ')}` : ''}`, failed.length ? 6000 : 3000);
+}
+$('#btnAddPhotos').onclick = () => $('#addPhotosInput').click();
+$('#addPhotosInput').onchange = e => { const fs = [...e.target.files]; e.target.value = ''; if (fs.length) addPhotos(fs); };
+
 /* ================= 작업 화면 ================= */
 async function openRoot(p) {
   let r;
@@ -178,11 +220,12 @@ async function openRoot(p) {
   $('#rootPath').textContent = r.root;
   if (LG.undo && LG.undo.root !== r.root) LG.undo = null;
   renderFolders(); renderLegacyBar();
-  openFolder(S.folders[0]);
+  const lf = lastFolder();
+  openFolder(S.folders.find(f => samePath(f.path, lf)) || S.folders[0]);
 }
 async function goHome() {
   if (S.folders.some(isDirty) && !(await confirmDlg('처음 화면으로', '저장하지 않은 폴더가 있어요. 고른 순서는 임시로 기억돼서 다음에 이어서 할 수 있어요.<br>처음 화면으로 갈까요?'))) return;
-  $('#saveModal').hidden = true; $('#work').hidden = true; $('#start').hidden = false; boot();
+  $('#saveModal').hidden = true; $('#work').hidden = true; $('#start').hidden = false; boot(S.cur?.path);
 }
 $('#btnHome').onclick = goHome;
 async function quitApp() {
@@ -219,6 +262,7 @@ $('#folderFilter').oninput = renderFolders;
 
 async function openFolder(f) {
   S.cur = f; renderFolders();
+  try { localStorage.setItem(LAST_KEY, f.path); } catch { /* 저장 못 해도 됨 */ }
   if (!f.data) {
     let r;
     try { r = await api('folder?path=' + enc(f.path)); } catch (e) { return toast(e.message); }

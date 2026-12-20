@@ -1,4 +1,4 @@
-import { refineMask, estimateForeground, alphaLUT, composeInto, stampBrush, removeDust, changedSpots, setSpot, releaseCaches } from './imgproc.js';
+import { refineMask, estimateForeground, alphaLUT, composeInto, mosaicBlocks, stampBrush, removeDust, changedSpots, setSpot, releaseCaches } from './imgproc.js';
 import { stainCore, dilate, boxCut } from './stain.js';
 import { spotFeatures, dustCandidates, harvest, diffMask, train, predict, upsampleProb, P_DROP, P_KEEP, LEARN_MIN } from './learn.js';
 import { runIsnet, runLamaMany, lamaBatch, warmup, aiDevice } from './ai.js';
@@ -13,7 +13,7 @@ const BG_TOOLS = ['rect', 'keep', 'erase', 'lassoErase', 'lassoKeep'];
 const topOf = t => BG_TOOLS.includes(t) ? 'bg' : t;
 const CFG_KEY = 'gpt.toolcfg.v1';
 const CFG = (() => {
-  const d = { dust: { size: 55, dust: 6, sens: 55, tex: true, ai: true }, auto: { dust: true, stain: true, ai: true, noBox: true, learn: true }, ai: { size: 18, instant: true }, stain: { scale: 35, mode: 'both', sens: 50 }, keep: { size: 35, hard: 50, smart: false }, erase: { size: 35, hard: 50, smart: false }, lastBgSub: 'rect', lastTool: 'dust', split: false, v23: false, v26: false };
+  const d = { dust: { size: 55, dust: 6, sens: 55, tex: true, ai: true }, auto: { dust: true, stain: true, ai: true, noBox: true, learn: true }, ai: { size: 18, instant: true }, stain: { scale: 35, mode: 'both', sens: 50 }, keep: { size: 35, hard: 50, smart: false }, erase: { size: 35, hard: 50, smart: false }, mos: { size: 25 }, lastBgSub: 'erase', lastTool: 'dust', split: false, v23: false, v26: false };
   try { const v = JSON.parse(localStorage.getItem(CFG_KEY) || 'null'); if (v) for (const k of Object.keys(d)) d[k] = typeof d[k] === 'object' ? { ...d[k], ...(v[k] || {}) } : (v[k] ?? d[k]); } catch { }
   // v2.3: 먼지 제거(H)·얼룩 브러시가 빠지고 '자동 찾아 지우기'로 합쳐짐. 얼룩은 바닥만이 아니라 건프라 빼고 전체에서
   if (!d.v23) { d.v23 = true; if (['heal', 'stain'].includes(d.lastTool)) d.lastTool = d.lastTool === 'heal' ? 'ai' : 'auto'; }
@@ -25,11 +25,11 @@ const saveCfg = () => { try { localStorage.setItem(CFG_KEY, JSON.stringify(CFG))
 // 슬라이더 값(1~100) ↔ 실제 반지름(사진 px). 사진 짧은 변의 0.3%~21%
 const rOf = v => Math.max(1, Math.min(E.W, E.H) * 0.003 * Math.exp(v / 100 * Math.log(70)));
 const SUB_HELP = {
-  rect: '사진 위에 <b>건프라만 감싸게 사각형</b>을 그리면 그 안에서 AI가 피사체를 찾아요. <b>Shift</b>를 누른 채 그리면 영역이 추가돼요.',
-  keep: '칠한 곳이 <b>남아요</b>. AI가 놓친 부분(빔 사벨, 안테나 등)을 칠해서 살려요.',
-  erase: '칠한 곳이 <b>배경</b>이 돼요. 함께 잡힌 박스 그림 같은 걸 지워요.',
-  lassoErase: '테두리를 그리면 <b>안쪽이 한 번에 배경</b>이 돼요. 넓은 박스 그림을 지울 때 편해요.',
-  lassoKeep: '테두리를 그리면 <b>안쪽을 한 번에 남겨요</b>.',
+  rect: '<b>건프라만 감싸게 사각형</b>을 그리면 그 안에서 AI가 건프라를 찾고, <b>나머지(배경)를 모자이크</b>해요. <b>Shift</b>를 누른 채 그리면 남길 곳이 추가돼요.',
+  keep: '칠한 곳의 <b>모자이크가 없어져요</b>. AI가 배경으로 잘못 잡은 건프라 부분(빔 사벨, 안테나 등)을 살려요.',
+  erase: '칠한 곳이 <b>모자이크</b>돼요. 가리고 싶은 글씨·얼굴·박스 그림 등을 칠해요.',
+  lassoErase: '테두리를 그리면 <b>안쪽이 한 번에 모자이크</b>돼요. 넓은 곳을 가릴 때 편해요.',
+  lassoKeep: '테두리를 그리면 <b>안쪽 모자이크가 한 번에 없어져요</b>.',
 };
 let E = null;      // 편집 상태
 let done = null;   // openEditor의 resolve
@@ -74,10 +74,9 @@ async function start(opts, url, fromOrig) {
   const out = document.createElement('canvas'); out.width = W; out.height = H;
   const octx = out.getContext('2d');
   octx.putImageData(id, 0, 0);
-  const prevBg = E?.lastBg;
   E = {
     W, H, base, bctx, out, octx, buf: id.data, src: new Uint8ClampedArray(id.data), cmp: null,
-    mask: null, fg: null, fgDirty: false, bg: 'none', lastBg: prevBg || localStorage.getItem('gpt.lastBg') || 'black',
+    mask: null, fg: null, fgDirty: false, bg: 'none', lastBg: 'mosaic', mos: null,
     lut: alphaLUT(+$('#edgeSoft').value, +$('#edgeShift').value), showMask: false,
     tool: 'dust', view: { s: 1, tx: 0, ty: 0 }, undo: [], redo: [],
     dirty: fromOrig, fromOrig, geom: null, ptr: null, op: null, compare: false, space: false, split: !!CFG.split,
@@ -283,19 +282,22 @@ function composeRect(x0, y0, x1, y1) {
   for (let y = y0; y < y1; y += BAND) {
     const ye = Math.min(y1, y + BAND), w = x1 - x0;
     const id = E.octx.createImageData(w, ye - y);
-    composeInto(id.data, w, E.buf, E.mask, E.fg, E.W, x0, y, x1, ye, E.lut, E.bg, E.showMask);
+    composeInto(id.data, w, E.buf, E.mask, E.fg, E.W, x0, y, x1, ye, E.lut, E.bg, E.showMask, E.bg === 'mosaic' ? mosOf() : null);
     E.octx.putImageData(id, x0, y);
   }
 }
 function composeAll() { composeRect(0, 0, E.W, E.H); requestDraw(); }
-function updateBase(r) { E.bctx.putImageData(new ImageData(E.buf, E.W, E.H), 0, 0, r.x, r.y, r.w, r.h); }
+function updateBase(r) { E.bctx.putImageData(new ImageData(E.buf, E.W, E.H), 0, 0, r.x, r.y, r.w, r.h); if (E.mos) E.mos = mosaicBlocks(E.buf, E.W, E.H, E.mos.B, E.mos, r); }
+// 모자이크 칸 크기: 슬라이더 1~100 → 사진 짧은 변의 0.5%~5.5%
+const mosB = () => Math.max(4, Math.round(Math.min(E.W, E.H) * (0.005 + CFG.mos.size / 100 * 0.05)));
+function mosOf() { const B = mosB(); if (!E.mos || E.mos.B !== B || E.mos.bw !== Math.ceil(E.W / B) || E.mos.bh !== Math.ceil(E.H / B)) E.mos = mosaicBlocks(E.buf, E.W, E.H, B); return E.mos; }
 let fgTimer = 0;
 function scheduleFG(delay = 250) {
   E.fgDirty = true; clearTimeout(fgTimer);
   fgTimer = setTimeout(() => { if (!E) return; computeFG(); composeAll(); }, delay);
 }
 function computeFG() {
-  if (!E.mask) return;
+  if (!E.mask || E.bg === 'mosaic' || E.bg === 'none') { E.fgDirty = false; return; }   // 모자이크는 가장자리 색 정리가 필요 없음
   E.fg = estimateForeground(E.buf, E.mask, E.W, E.H, E.fg, Math.max(6, Math.round(Math.min(E.W, E.H) / 220)));
   E.fgDirty = false;
 }
@@ -344,10 +346,7 @@ function updateButtons() {
 /* ---------- 배경 ---------- */
 function setBg(mode, silent) {
   E.bg = mode;
-  if (mode !== 'none') { E.lastBg = mode; try { localStorage.setItem('gpt.lastBg', mode); } catch { } }
-  document.querySelectorAll('#bgSeg button').forEach(b => b.classList.toggle('on', b.dataset.bg === mode));
   if (!silent) {
-    if (mode !== 'none' && !E.mask) { ui.toast('먼저 "AI로 피사체 찾기"를 누르거나 브러시로 남길 부분을 칠해 주세요', 3500); }
     E.dirty = true; updateButtons();
     if (E.mask && E.fgDirty) computeFG();
     composeAll();
@@ -358,7 +357,6 @@ function ensureMask(fill) {
   pushUndo({ kind: 'maskAll', data: null, bg: E.bg });
   E.mask = new Uint8Array(E.W * E.H).fill(fill);
   E.fg = null;
-  if (!fill) ui.toast('칠한 부분만 남고 나머지는 배경이 돼요. 보통은 "AI로 피사체 찾기" 후 다듬는 게 빨라요', 4500);
   if (E.bg === 'none') setBg(E.lastBg, true);
   composeAll();
 }
@@ -396,7 +394,7 @@ async function runAI(rect, add) {
     busy('가장자리 색 정리 중…');
     await new Promise(r => setTimeout(r, 20));
     computeFG(); composeAll();
-    ui.toast(rect ? '사각형 안에서 피사체를 찾았어요. 남은 부분은 브러시로 다듬어 보세요' : '피사체를 찾았어요. 박스 그림 등이 함께 잡혔다면 사각형으로 범위를 좁혀 보세요', 4000);
+    ui.toast(rect ? '사각형 안에서 건프라를 찾고 나머지를 모자이크했어요. 잘못된 곳은 브러시로 다듬어 보세요' : '건프라를 찾고 배경을 모자이크했어요. 박스 그림 등이 건프라로 잡혔다면 사각형으로 범위를 좁히거나 🔲 칠하기로 가려 보세요', 4500);
   } catch (e) {
     if (e.message !== 'cancel') { console.error(e); ui.toast('AI 처리 실패: ' + e.message, 6000); }
   } finally { unbusy(); }
@@ -421,7 +419,7 @@ function applyLasso(pts, keep) {
   x1 = Math.min(E.W, Math.ceil(x1) + 1); y1 = Math.min(E.H, Math.ceil(y1) + 1);
   const w = x1 - x0, h = y1 - y0;
   if (w < 2 || h < 2) return;
-  ensureMask(keep ? 0 : 255);
+  ensureMask(255);
   const c = new OffscreenCanvas(w, h), x = c.getContext('2d', { willReadFrequently: true });
   x.fillStyle = '#fff'; x.beginPath(); x.moveTo(pts[0] - x0, pts[1] - y0);
   for (let k = 2; k < pts.length; k += 2) x.lineTo(pts[k] - x0, pts[k + 1] - y0);
@@ -522,9 +520,8 @@ async function aiRunPending() {
 function aiClearPending() { if (!E?.aiPend) return; E.aiPend = null; syncOpts(); requestDraw(); }
 
 /* ---------- AI 얼룩 자동 찾기 ---------- */
-// 건프라 영역: 배경 바꾸기로 이미 고른 게 있으면 그것, 없으면 AI로 한 번 찾아 기억 (사진이 바뀌면 다시)
+// 건프라 영역: AI로 한 번 찾아 기억 (사진이 바뀌면 다시). 모자이크용 칠한 범위(E.mask)는 건프라 영역이 아니라서 안 씀
 async function subjectMask() {
-  if (E.mask) return E.mask;
   if (E.subj) return E.subj;
   const prob = await runIsnet(E.base, { x: 0, y: 0, w: E.W, h: E.H }, { ...ui, busy });
   const S = 1024, W = E.W, H = E.H, out = new Uint8Array(W * H);
@@ -626,7 +623,7 @@ async function learnPast() {
   try { pairs = (await ui.api('learn/pairs')).pairs; } catch (e) { return ui.toast(e.message, 4000); }
   const done = new Set(LEARN.past), todo = pairs.filter(p => !done.has(p.edited));
   if (!todo.length) return ui.toast(pairs.length ? '예전에 보정한 사진은 이미 다 배웠어요' : '이 폴더 아래에서 예전에 보정해 저장한 사진(원본 폴더의 원본)을 못 찾았어요', 4000);
-  const ok = await ui.confirmDlg('예전 보정으로 배우기', `보정해서 저장한 사진 <b>${todo.length}장</b>의 원본과 보정본을 비교해, 어디를 지웠는지 배워요.<br>사진마다 AI로 건프라를 찾고 먼지 후보를 다시 찾아서 시간이 걸려요 (중간에 멈출 수 있어요).<br>자르기·회전·배경 바꾸기로 많이 바뀐 사진은 건너뛰어요.`, [['취소', false], ['배우기', true, 'primary']]);
+  const ok = await ui.confirmDlg('예전 보정으로 배우기', `보정해서 저장한 사진 <b>${todo.length}장</b>의 원본과 보정본을 비교해, 어디를 지웠는지 배워요.<br>사진마다 AI로 건프라를 찾고 먼지 후보를 다시 찾아서 시간이 걸려요 (중간에 멈출 수 있어요).<br>자르기·회전·모자이크로 많이 바뀐 사진은 건너뛰어요.`, [['취소', false], ['배우기', true, 'primary']]);
   if (!ok) return;
   E.aiStop = false;
   const stop = $('#edBusyStop'); stop.hidden = false; stop.onclick = () => { E.aiStop = true; stop.hidden = true; };
@@ -1005,7 +1002,7 @@ function cropMove(op, p) {
 }
 function setImage(st) {
   E.aiPend = null; E.persp = null; $('#perspRow').hidden = true;   // 크기가 바뀌면 모아 둔 칠한 곳은 버림
-  E.W = st.W; E.H = st.H; E.buf = st.buf; E.src = st.src; E.mask = st.mask;
+  E.W = st.W; E.H = st.H; E.buf = st.buf; E.src = st.src; E.mask = st.mask; E.mos = null;
   E.base.width = E.W; E.base.height = E.H; E.bctx.putImageData(new ImageData(E.buf, E.W, E.H), 0, 0);
   E.out.width = E.W; E.out.height = E.H;
   E.cmp = null; E.fg = null; E.geom = null; E.subj = null; E.pvSmall = null;
@@ -1177,9 +1174,11 @@ cv.addEventListener('pointerdown', e => {
   if (E.tool === 'rect') {
     E.op = { kind: 'rect', x0: p.x, y0: p.y, x: p.x, y: p.y, w: 0, h: 0, add: e.shiftKey };
   } else if (E.tool === 'lassoErase' || E.tool === 'lassoKeep') {
+    if (E.tool === 'lassoKeep' && !E.mask) { ui.toast('지울 모자이크가 없어요', 2000); return; }
     E.op = { kind: 'lasso', pts: [p.x, p.y], last: p };
   } else if (E.tool === 'keep' || E.tool === 'erase') {
-    ensureMask(E.tool === 'keep' ? 0 : 255);
+    if (E.tool === 'keep' && !E.mask) { ui.toast('지울 모자이크가 없어요', 2000); return; }
+    ensureMask(255);
     E.op = { kind: 'stroke', snap: E.mask.slice(), last: p, bx0: E.W, by0: E.H, bx1: 0, by1: 0 };
     dab(p);
   }
@@ -1310,6 +1309,7 @@ function syncOpts() {
   $('#aiPendInfo').textContent = E.aiPend ? `칠한 곳 ${E.aiPend.paths.length}번 — 아래 버튼(Enter)으로 한꺼번에 지워요` : '칠한 곳이 없어요';
   const b = CFG[E.tool === 'erase' ? 'erase' : 'keep'];
   $('#bgBrush').value = b.size; $('#bgBrushVal').textContent = px(b.size);
+  $('#mosSize').value = CFG.mos.size; $('#mosSizeVal').textContent = CFG.mos.size;
   $('#bgHard').value = b.hard; $('#bgHardVal').textContent = b.hard + '%';
   $('#bgSmart').checked = b.smart;
 }
@@ -1347,7 +1347,7 @@ document.querySelectorAll('#subTools button').forEach(b => b.onclick = () => E &
 $('#panFit').onclick = () => E && fit();
 $('#pan100').onclick = () => zoomCenter(1);
 $('#pan200').onclick = () => zoomCenter(2);
-document.querySelectorAll('#bgSeg button').forEach(b => b.onclick = () => E && setBg(b.dataset.bg));
+$('#mosSize').oninput = e => { if (!E) return; CFG.mos.size = +e.target.value; $('#mosSizeVal').textContent = CFG.mos.size; saveCfg(); E.mos = null; if (E.mask) { E.dirty = true; updateButtons(); } composeAll(); };
 $('#btnAiAll').onclick = () => E && runAI(null, false);
 $('#btnMaskClear').onclick = () => {
   if (!E || !E.mask) return;
@@ -1417,7 +1417,7 @@ async function makeResult() {
     const BAND = 256;
     for (let y = 0; y < E.H; y += BAND) {
       const ye = Math.min(E.H, y + BAND), id = cx.createImageData(E.W, ye - y);
-      composeInto(id.data, E.W, E.buf, E.mask, E.fg, E.W, 0, y, E.W, ye, E.lut, E.bg, false);
+      composeInto(id.data, E.W, E.buf, E.mask, E.fg, E.W, 0, y, E.W, ye, E.lut, E.bg, false, E.bg === 'mosaic' ? mosOf() : null);
       cx.putImageData(id, 0, y);
     }
     const blob = await new Promise(r => c.toBlob(r, 'image/jpeg', 0.95));

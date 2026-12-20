@@ -25,7 +25,7 @@ import (
 //go:embed web
 var webRoot embed.FS
 
-var appVersion = "2.10.0" // 시험용으로 -ldflags "-X main.appVersion=…"로 바꿀 수 있게 var
+var appVersion = "2.11.0" // 시험용으로 -ldflags "-X main.appVersion=…"로 바꿀 수 있게 var
 
 const (
 	appID    = "gunpla-photo-tool"
@@ -276,6 +276,7 @@ func (s *Server) routes() http.Handler {
 		"locate":         s.apiLocate,
 		"learn":          s.apiLearn,
 		"update":         s.apiUpdate,
+		"upload":         s.apiUpload,
 		"update/apply":   s.apiUpdateApply,
 		"learn/pairs":    s.apiLearnPairs,
 		"startdir":       s.apiStartDir,

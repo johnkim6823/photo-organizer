@@ -177,8 +177,24 @@ export function alphaLUT(soft, shift) {
 }
 
 // 영역 합성: out(RGBA)에 결과를 쓴다
-export function composeInto(out, ow, buf, mask, fg, W, x0, y0, x1, y1, lut, mode, showMask) {
-  const C = mode === 'white' ? 255 : 0;
+// 모자이크: B×B 칸마다 평균 색. prev가 같은 칸 크기면 rect에 걸친 칸만 다시 계산
+export function mosaicBlocks(buf, W, H, B, prev, rect) {
+  const bw = Math.ceil(W / B), bh = Math.ceil(H / B);
+  const m = prev && prev.B === B && prev.bw === bw && prev.bh === bh ? prev : { B, bw, bh, avg: new Uint8ClampedArray(bw * bh * 3) };
+  const r = m === prev && rect ? rect : { x: 0, y: 0, w: W, h: H };
+  const bx0 = Math.floor(r.x / B), by0 = Math.floor(r.y / B), bx1 = Math.min(bw, Math.ceil((r.x + r.w) / B)), by1 = Math.min(bh, Math.ceil((r.y + r.h) / B));
+  for (let by = by0; by < by1; by++) for (let bx = bx0; bx < bx1; bx++) {
+    let s0 = 0, s1 = 0, s2 = 0, n = 0;
+    const ye = Math.min(H, (by + 1) * B), xe = Math.min(W, (bx + 1) * B);
+    for (let y = by * B; y < ye; y++) for (let x = bx * B, k = (y * W + x) * 4; x < xe; x++, k += 4) { s0 += buf[k]; s1 += buf[k + 1]; s2 += buf[k + 2]; n++; }
+    const o = (by * bw + bx) * 3; m.avg[o] = s0 / n; m.avg[o + 1] = s1 / n; m.avg[o + 2] = s2 / n;
+  }
+  return m;
+}
+
+// mask: 255 = 그대로(선명), 0 = 배경. mode 'mosaic'이면 배경 자리를 모자이크(mos) 칸 색으로
+export function composeInto(out, ow, buf, mask, fg, W, x0, y0, x1, y1, lut, mode, showMask, mos) {
+  const C = mode === 'white' ? 255 : 0, mz = mode === 'mosaic' && mos;
   for (let y = y0; y < y1; y++) {
     let o = ((y - y0) * ow) * 4;
     for (let x = x0; x < x1; x++, o += 4) {
@@ -189,8 +205,13 @@ export function composeInto(out, ow, buf, mask, fg, W, x0, y0, x1, y1, lut, mode
         if (showMask) {
           if (a < 1) { const t = (1 - a) * 0.6; r = r * (1 - t) + 255 * t; g = g * (1 - t) + 40 * t; b = b * (1 - t) + 60 * t; }
         } else if (a < 1) {
-          if (fg && fg[k + 3]) { r = fg[k]; g = fg[k + 1]; b = fg[k + 2]; }
-          r = r * a + C * (1 - a); g = g * a + C * (1 - a); b = b * a + C * (1 - a);
+          if (mz) {
+            const o = (((y / mos.B) | 0) * mos.bw + ((x / mos.B) | 0)) * 3, t = 1 - a;
+            r = r * a + mos.avg[o] * t; g = g * a + mos.avg[o + 1] * t; b = b * a + mos.avg[o + 2] * t;
+          } else {
+            if (fg && fg[k + 3]) { r = fg[k]; g = fg[k + 1]; b = fg[k + 2]; }
+            r = r * a + C * (1 - a); g = g * a + C * (1 - a); b = b * a + C * (1 - a);
+          }
         }
       }
       out[o] = r; out[o + 1] = g; out[o + 2] = b; out[o + 3] = 255;
