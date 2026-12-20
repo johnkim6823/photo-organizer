@@ -635,3 +635,40 @@ func TestLearnStoreAndPairs(t *testing.T) {
 		t.Fatalf("reset %v", g)
 	}
 }
+
+// 제품판 업데이트: 새 버전 찾기, exe 바꾸기(이전 판 보관), 버전 비교
+func TestUpdateSwap(t *testing.T) {
+	if !newerVer("2.10.0", "2.9.0") || newerVer("2.9.0", "2.10.0") || newerVer("2.9.0", "2.9.0") {
+		t.Fatal("version compare")
+	}
+	d := t.TempDir()
+	upd := filepath.Join(d, "업데이트")
+	os.MkdirAll(upd, 0o755)
+	for _, n := range []string{"건프라사진정리_v2.9.0.exe", "건프라사진정리_v2.11.0.exe", "건프라사진정리_v2.10.3.exe", "메모.txt"} {
+		os.WriteFile(filepath.Join(upd, n), []byte(n), 0o644)
+	}
+	u := findUpdate(upd, "2.10.0")
+	if u == nil || u.Version != "2.11.0" {
+		t.Fatalf("find %v", u)
+	}
+	if findUpdate(upd, "2.11.0") != nil {
+		t.Fatal("no newer expected")
+	}
+	cur := filepath.Join(d, "건프라사진정리.exe")
+	os.WriteFile(cur, []byte("old"), 0o644)
+	if err := swapExe(cur, u.Path, filepath.Join(upd, "이전 버전"), "2.10.0"); err != nil {
+		t.Fatal(err)
+	}
+	if b, _ := os.ReadFile(cur); string(b) != "건프라사진정리_v2.11.0.exe" {
+		t.Errorf("new exe %q", b)
+	}
+	if b, _ := os.ReadFile(filepath.Join(upd, "이전 버전", "건프라사진정리_v2.10.0.exe")); string(b) != "old" {
+		t.Errorf("kept %q", b)
+	}
+	if fileExists(u.Path) {
+		t.Error("update file should be moved")
+	}
+	if fileExists(cur + ".old") == false {
+		t.Error(".old expected until cleanup")
+	}
+}

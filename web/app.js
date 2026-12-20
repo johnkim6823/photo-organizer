@@ -37,7 +37,7 @@ export function confirmDlg(title, html, buttons = [['취소', false], ['확인',
     $('#dialog').hidden = false;
   });
 }
-function showGone() { $('#gone').hidden = false; }
+function showGone() { if (!window.__gptQuitting) $('#gone').hidden = false; }
 
 // 창이 열려 있는 동안 연결 유지 (창을 닫으면 프로그램이 스스로 종료)
 const es = new EventSource('/api/events?t=' + TOKEN);
@@ -1028,3 +1028,33 @@ $('#btnConvertUndoBar').onclick = async () => { if (await undoConvert()) { LG.do
 
 window.addEventListener('beforeunload', () => { try { es.close(); } catch { } });
 boot().catch(e => toast(e.message, 5000));
+
+/* ---------- 제품판 업데이트 알림 · 개발판 표시 ---------- */
+let updLater = '';
+async function checkUpdate() {
+  let r; try { r = await api('update'); } catch { return; }
+  if (r.channel === 'dev') {
+    $('#devBadge').hidden = false; $('#devBadge').textContent = `🧪 개발판 v${r.version}`;
+    if (!document.title.startsWith('🧪')) document.title = '🧪 개발판 · ' + document.title;
+    return;
+  }
+  const u = r.update;
+  if (!u || updLater === u.version) { $('#updBar').hidden = true; return; }
+  $('#updTxt').innerHTML = `🔔 새 버전 <b>v${esc(u.version)}</b>이 준비됐어요 (지금 v${esc(r.version)}) · 고른 사진·보정 대기본은 그대로 이어져요`;
+  $('#updBar').hidden = false;
+}
+$('#updLater').onclick = () => { updLater = ($('#updTxt').textContent.match(/v([\d.]+)/) || [])[1] || ''; $('#updBar').hidden = true; };
+$('#updApply').onclick = async () => {
+  if (!$('#editor').hidden) return toast('보정 화면을 적용하거나 취소해서 닫은 뒤 바꿔 주세요', 3500);
+  const ok = await confirmDlg('새 버전으로 바꾸기', '프로그램을 새 버전으로 바꾸고 다시 켜요.<br>지금 판은 <b>업데이트\\이전 버전</b> 폴더에 보관돼서, 문제가 있으면 되돌릴 수 있어요.', [['취소', false], ['바꾸고 다시 켜기', true, 'primary']]);
+  if (!ok) return;
+  try {
+    const r = await api('update/apply', { body: {} });
+    $('#updBar').hidden = true;
+    confirmDlg('다시 켜는 중…', `v${esc(r.version)}로 바꿨어요. 잠시 뒤 새 창이 열려요.<br>이 창은 저절로 닫히고, 안 닫히면 닫아 주세요.`, []);
+    window.__gptQuitting = true;
+    setTimeout(() => window.close(), 6000);
+  } catch (e) { toast(e.message, 6000); }
+};
+checkUpdate();
+setInterval(checkUpdate, 60000);

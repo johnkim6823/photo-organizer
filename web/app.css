@@ -475,3 +475,8 @@ button.danger:hover{background:#a52314;border-color:#a52314;color:#fff}
 #rvTime[hidden]{display:none}
 
 .learnInfo{font-size:12.5px;color:var(--sub);margin:2px 0 4px;line-height:1.5}
+
+/* 업데이트 알림 · 개발판 표시 */
+#updBar{position:fixed;top:0;left:50%;transform:translateX(-50%);z-index:9000;display:flex;gap:8px;align-items:center;background:#fff8e6;border:1px solid #f0c36d;border-top:0;border-radius:0 0 10px 10px;padding:7px 12px;font-size:13.5px;box-shadow:0 4px 14px rgba(0,0,0,.12)}
+#updBar[hidden],#devBadge[hidden]{display:none}
+#devBadge{position:fixed;right:10px;bottom:10px;z-index:9000;background:#eef4ff;border:1px solid #8fb0ff;color:#1f4fbf;border-radius:8px;padding:5px 10px;font-size:13px;font-weight:700;pointer-events:auto;cursor:help}

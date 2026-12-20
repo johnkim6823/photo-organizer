@@ -25,10 +25,11 @@ import (
 //go:embed web
 var webRoot embed.FS
 
+var appVersion = "2.10.0" // 시험용으로 -ldflags "-X main.appVersion=…"로 바꿀 수 있게 var
+
 const (
-	appID      = "gunpla-photo-tool"
-	appVersion = "2.9.0"
-	prefPort   = 38517
+	appID    = "gunpla-photo-tool"
+	prefPort = 38517
 )
 
 type Settings struct {
@@ -72,7 +73,7 @@ type Server struct {
 }
 
 func main() {
-	dataDir := appDataDir()
+	dataDir := channelDataDir(appDataDir())
 	_ = os.MkdirAll(dataDir, 0o755)
 	logPath := filepath.Join(dataDir, "log.txt")
 	if fi, err := os.Stat(logPath); err == nil && fi.Size() > 2<<20 {
@@ -81,7 +82,14 @@ func main() {
 	if lf, err := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644); err == nil {
 		log.SetOutput(lf)
 	}
-	log.Printf("start %s %s", appID, appVersion)
+	log.Printf("start %s %s (%s)", appID, appVersion, channel)
+	afterUpdate := false
+	for _, a := range os.Args[1:] {
+		afterUpdate = afterUpdate || a == "--after-update"
+	}
+	if afterUpdate {
+		waitPort(channelPort(), 15*time.Second)
+	}
 
 	if url := existingInstance(dataDir); url != "" {
 		log.Printf("already running: %s", url)
@@ -91,12 +99,13 @@ func main() {
 
 	s := newServer(dataDir)
 	go pruneThumbs(filepath.Join(dataDir, "thumbs"))
+	go cleanupOld()
 	var ln net.Listener
 	var err error
-	if p := os.Getenv("GPT_PORT"); p != "" {
-		ln, err = net.Listen("tcp", "127.0.0.1:"+p)
+	if os.Getenv("GPT_PORT") != "" {
+		ln, err = net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", channelPort()))
 	} else {
-		ln, err = net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", prefPort))
+		ln, err = net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", channelPort()))
 		if err != nil {
 			ln, err = net.Listen("tcp", "127.0.0.1:0")
 		}
@@ -160,7 +169,11 @@ func newServer(dataDir string) *Server {
 	}
 	_ = readJSONFile(filepath.Join(dataDir, "drafts.json"), &s.drafts)
 	s.edits = newEditStore(filepath.Join(dataDir, "edits"))
-	s.models = newModels(filepath.Join(dataDir, "models"))
+	modelDir := filepath.Join(dataDir, "models")
+	if isDev() { // 개발판은 제품판이 받아 둔 AI 모델을 같이 씀
+		modelDir = filepath.Join(appDataDir(), "models")
+	}
+	s.models = newModels(modelDir)
 	return s
 }
 
@@ -262,6 +275,8 @@ func (s *Server) routes() http.Handler {
 		"legacy":         s.apiLegacy,
 		"locate":         s.apiLocate,
 		"learn":          s.apiLearn,
+		"update":         s.apiUpdate,
+		"update/apply":   s.apiUpdateApply,
 		"learn/pairs":    s.apiLearnPairs,
 		"startdir":       s.apiStartDir,
 		"convert":        s.apiConvert,
