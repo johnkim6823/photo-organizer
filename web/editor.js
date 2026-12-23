@@ -1,7 +1,8 @@
 import { refineMask, alphaLUT, composeInto, mosaicBlocks, stampBrush, removeDust, changedSpots, setSpot, releaseCaches } from './imgproc.js';
 import { stainCore, dilate, boxCut } from './stain.js';
 import { spotFeatures, dustCandidates, harvest, diffMask, train, predict, upsampleProb, P_DROP, P_KEEP, LEARN_MIN } from './learn.js';
-import { runIsnet, runLamaMany, lamaBatch, warmup, aiDevice, aiIdle, aiShutdown } from './ai.js';
+import { runIsnet, runLamaMany, runDustNet, lamaBatch, warmup, aiDevice, aiIdle, aiShutdown } from './ai.js';
+import { halfRGBA, holesFromProb, fillHoles } from './dustnet.js';
 import { planWindows, prepWindow, compositeWindow } from './lama.js';
 import { findQuad, findQuadEdges, edgePrep, scoreQuad, quadOk, outSize, warp, rectToQuad } from './persp.js';
 
@@ -13,7 +14,7 @@ const BG_TOOLS = ['rect', 'keep', 'erase', 'lassoErase', 'lassoKeep'];
 const topOf = t => BG_TOOLS.includes(t) ? 'bg' : t;
 const CFG_KEY = 'gpt.toolcfg.v1';
 const CFG = (() => {
-  const d = { dust: { size: 55, dust: 6, sens: 55, tex: true, ai: true }, auto: { dust: true, stain: true, ai: true, noBox: true, learn: true }, ai: { size: 18, instant: true }, stain: { scale: 35, mode: 'both', sens: 50 }, keep: { size: 35, hard: 50, smart: false }, erase: { size: 35, hard: 50, smart: false }, mos: { size: 25 }, lastBgSub: 'erase', lastTool: 'dust', split: false, v23: false, v26: false };
+  const d = { dust: { size: 55, dust: 6, sens: 55, tex: true, ai: true }, auto: { dust: true, stain: true, ai: true, noBox: true, learn: true, net: false }, ai: { size: 18, instant: true }, stain: { scale: 35, mode: 'both', sens: 50 }, keep: { size: 35, hard: 50, smart: false }, erase: { size: 35, hard: 50, smart: false }, mos: { size: 25 }, lastBgSub: 'erase', lastTool: 'dust', split: false, v23: false, v26: false };
   try { const v = JSON.parse(localStorage.getItem(CFG_KEY) || 'null'); if (v) for (const k of Object.keys(d)) d[k] = typeof d[k] === 'object' ? { ...d[k], ...(v[k] || {}) } : (v[k] ?? d[k]); } catch { }
   // v2.3: 먼지 제거(H)·얼룩 브러시가 빠지고 '자동 찾아 지우기'로 합쳐짐. 얼룩은 바닥만이 아니라 건프라 빼고 전체에서
   if (!d.v23) { d.v23 = true; if (['heal', 'stain'].includes(d.lastTool)) d.lastTool = d.lastTool === 'heal' ? 'ai' : 'auto'; }
@@ -710,13 +711,43 @@ async function aiRefill(before, rr, label) {
   } finally { stop.hidden = true; }
   return { done: k, total: n };
 }
+// 먼지 AI 기준: 민감도(1~100)가 높을수록 낮은 확률도 지움. 기본 55 → 0.3
+// (학습에 안 쓴 폴더에서 맞춘 값: 이때 예전 방식만큼 눈에 띄는 먼지를 찾으면서 잘못 찾는 곳은 약 12% 적음)
+function netThr() { return Math.max(0.05, Math.min(0.8, 0.3 + (55 - CFG.dust.sens) * 0.004)); }
+/* 🧠 먼지 AI: ① 예전 방식으로 후보를 넉넉히 찾고(배울 때와 같은 설정) ② AI가 사진+후보를 보고 진짜 지울 곳을 고름
+   → AI가 고른 곳만 남기고(예전 방식이 채운 값 그대로), 후보에 없던 곳은 주변 색으로 메움. all = 손대기 전 RGBA */
+async function netDust(all) {
+  const W = E.W, H = E.H, buf = E.buf, n = W * H;
+  removeDust(buf, W, H, null, { x: 0, y: 0, w: W, h: H }, 6, 65, true);
+  const w = W >> 1, h = H >> 1, cls = new Uint8Array(w * h), chg = new Uint8Array(n);
+  for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) {
+    const q = y * W + x, i = q * 4;
+    if (buf[i] !== all[i] || buf[i + 1] !== all[i + 1] || buf[i + 2] !== all[i + 2]) {
+      chg[q] = 1; if ((y >> 1) < h && (x >> 1) < w) cls[(y >> 1) * w + (x >> 1)] = 1;
+    }
+  }
+  const { d } = halfRGBA(all, W, H);
+  const prob = await runDustNet(d, window.__gpt ? cls.slice() : cls, w, h, { ...ui, busy });
+  if (E?.buf !== buf) throw new Error('cancel');
+  if (window.__gpt) window.__gpt.dust = { prob, cls, w, h, d: halfRGBA(all, W, H).d };   // 시험용
+  const holes = holesFromProb(prob, w, h, W, H, netThr(), 2), fill = new Uint8Array(n);
+  for (let q = 0, i = 0; q < n; q++, i += 4) {
+    if (!holes[q]) { if (chg[q]) { buf[i] = all[i]; buf[i + 1] = all[i + 1]; buf[i + 2] = all[i + 2]; } }
+    else if (!chg[q]) fill[q] = 1;
+  }
+  fillHoles(buf, W, H, fill);
+  let k = 0;
+  for (let i = 0; i < buf.length; i += 4) if (buf[i] !== all[i] || buf[i + 1] !== all[i + 1] || buf[i + 2] !== all[i + 2]) k++;
+  return k;
+}
 async function autoAll() {
   if (!E || isBusy() || E.review) return;
   if (!CFG.auto.dust && !CFG.auto.stain) return ui.toast('먼지 찾기나 얼룩 찾기 중 하나는 켜 주세요', 2500);
   const full = { x: 0, y: 0, w: E.W, h: E.H };
   let subj = null;
   const T = { t0: performance.now() }, sec = (a, b) => ((b - a) / 1000).toFixed(1);
-  if (CFG.auto.stain || CFG.auto.noBox) {
+  const useNet = CFG.auto.dust && CFG.auto.net;
+  if (CFG.auto.stain || (CFG.auto.noBox && !useNet) || (useNet && learnOn())) {   // 배운 판별 모델은 '건프라 위인지'도 봄
     try { busy('AI가 건프라를 찾는 중…'); subj = await subjectMask(); }
     catch (e) { if (e.message === 'cancel') { unbusy(); return; } ui.toast('AI를 쓸 수 없어서 건프라 구분 없이 찾아요 (' + e.message + ')', 4000); subj = null; }
     if (!E) return;
@@ -724,14 +755,23 @@ async function autoAll() {
   T.t1 = performance.now();
   busy('먼지·얼룩 찾는 중…'); await new Promise(r => setTimeout(r, 30));
   let area = null;
-  if (CFG.auto.noBox && CFG.auto.dust) {
+  if (CFG.auto.noBox && CFG.auto.dust && !useNet) {
     try { area = searchArea(subj); } catch (e) { area = null; console.warn(e); }
   }
   const beforeCv = document.createElement('canvas'); beforeCv.width = E.W; beforeCv.height = E.H; beforeCv.getContext('2d').drawImage(E.out, 0, 0);
   const all = getRegion(E.buf, 4, full);
-  let nd = 0, ns = 0;
+  let nd = 0, ns = 0, netOk = false;
   try {
-    if (CFG.auto.dust) nd = removeDust(E.buf, E.W, E.H, area?.sel || null, full, CFG.dust.dust, learnOn() ? Math.min(100, CFG.dust.sens + 10) : CFG.dust.sens, CFG.dust.tex);
+    if (useNet) {
+      try { nd = await netDust(all); netOk = true; }
+      catch (e) {
+        if (e.message === 'cancel') { if (E) setRegion(E.buf, 4, full, all); unbusy(); return; }
+        E.buf.set(all); ui.toast('먼지 AI를 쓰지 못해서 예전 방식으로 찾아요 (' + e.message + ')', 4000);
+      }
+      if (!E) return;
+      busy('먼지·얼룩 찾는 중…');
+    }
+    if (CFG.auto.dust && !netOk) nd = removeDust(E.buf, E.W, E.H, area?.sel || null, full, CFG.dust.dust, learnOn() ? Math.min(100, CFG.dust.sens + 10) : CFG.dust.sens, CFG.dust.tex);
     area = null;
     var afterDust = CFG.auto.stain ? E.buf.slice() : null;   // 얼룩이 바꾼 곳을 따로 알아 두려고 (원 색 구분)
     if (CFG.auto.stain) {
@@ -750,6 +790,7 @@ async function autoAll() {
   if (nd || ns) {
     busy('찾은 곳 살펴보는 중…'); await new Promise(r => setTimeout(r, 20));
     cands = changedSpots(E.buf, E.W, all, full);
+    // 배운 판별 모델(검토에서 살린 곳 등)은 먼지 AI가 찾은 곳에도 씀 — 먼지 AI는 예전 보정 사진으로, 판별 모델은 검토 결과로 배움
     const m = learnOn() ? LEARN.info.model : null;
     for (const sp of cands) {
       let k = 0; if (stainSel) for (let t = 0; t < sp.px.length; t++) k += stainSel[sp.px[t]];
@@ -775,7 +816,7 @@ async function autoAll() {
   }
   T.t3 = performance.now();
   const dev = aiDevice() ? ` (${aiDevice()})` : '';
-  E.lastTiming = `⏱ 건프라 찾기 ${sec(T.t0, T.t1)}초 · 먼지·얼룩 찾기 ${sec(T.t1, T.t2)}초` + (CFG.auto.ai ? ` · AI 채우기 ${aiN}곳 묶음 ${sec(T.t2, T.t3)}초${dev}` : '') + ` · 합계 ${sec(T.t0, T.t3)}초`;
+  E.lastTiming = `⏱ ${subj ? `건프라 찾기 ${sec(T.t0, T.t1)}초 · ` : ''}${netOk ? '🧠 먼지 AI' : '먼지'}·얼룩 찾기 ${sec(T.t1, T.t2)}초` + (CFG.auto.ai ? ` · AI 채우기 ${aiN}곳 묶음 ${sec(T.t2, T.t3)}초${dev}` : '') + ` · 합계 ${sec(T.t0, T.t3)}초`;
   unbusy();
   if (!E) return;
   updateBase(full);
@@ -1306,6 +1347,8 @@ function syncOpts() {
   $('#autoNoBox').checked = CFG.auto.noBox;
   $('#autoLearn').checked = CFG.auto.learn;
   $('#dustAi').checked = CFG.dust.ai;
+  $('#autoNet').checked = CFG.auto.net; $('#autoNet').disabled = !CFG.auto.dust;
+  $('#autoDustSize').closest('label').hidden = CFG.auto.net && CFG.auto.dust;   // 먼지 AI는 크기를 스스로 판단
   $('#autoDust').checked = CFG.auto.dust; $('#autoStain').checked = CFG.auto.stain; $('#autoAi').checked = CFG.auto.ai;
   $('#autoDustSize').value = CFG.dust.dust; $('#autoDustSizeVal').textContent = `지름 ${CFG.dust.dust * 2}px 이하`;
   $('#autoDustSens').value = CFG.dust.sens; $('#autoDustSensVal').textContent = CFG.dust.sens;
@@ -1330,7 +1373,8 @@ $('#dustTexture').onchange = e => { CFG.dust.tex = e.target.checked; saveCfg(); 
 $('#stainScale').oninput = e => { if (!E) return; CFG.stain.scale = +e.target.value; saveCfg(); syncOpts(); showSizePreview('stain'); };
 $('#stainSens').oninput = e => { if (!E) return; CFG.stain.sens = +e.target.value; saveCfg(); syncOpts(); showSizePreview('stain'); };
 $('#dustAi').onchange = e => { CFG.dust.ai = e.target.checked; saveCfg(); };
-$('#autoDust').onchange = e => { CFG.auto.dust = e.target.checked; saveCfg(); };
+$('#autoDust').onchange = e => { CFG.auto.dust = e.target.checked; saveCfg(); syncOpts(); };
+$('#autoNet').onchange = e => { CFG.auto.net = e.target.checked; saveCfg(); syncOpts(); };
 $('#autoStain').onchange = e => { CFG.auto.stain = e.target.checked; saveCfg(); };
 $('#autoAi').onchange = e => { CFG.auto.ai = e.target.checked; saveCfg(); };
 $('#autoDustSize').oninput = e => { if (!E) return; CFG.dust.dust = +e.target.value; saveCfg(); syncOpts(); showSizePreview('dust'); };

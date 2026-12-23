@@ -308,6 +308,7 @@
           <button id="btnAutoAll" class="full primary">🔍 자동으로 찾아서 지우기</button>
           <div class="sliders">
             <label class="chk"><input type="checkbox" id="autoDust"> 먼지 찾기 (건프라 위 포함)</label>
+            <label class="chk sub"><input type="checkbox" id="autoNet"> 🧠 먼지 AI로 찾기 (시험 — 내 보정 사진으로 배운 모델)</label>
             <label><span class="lt">먼지 크기 (이보다 작은 점) <b class="val" id="autoDustSizeVal"></b></span><input type="range" id="autoDustSize" min="2" max="20"></label>
             <label><span class="lt">먼지 민감도 <b class="val" id="autoDustSensVal"></b></span><input type="range" id="autoDustSens" min="1" max="100"></label>
           </div>
@@ -429,7 +430,8 @@
       <section><h3>🔍 자동 찾아 지우기 <kbd>S</kbd></h3><ul>
         <li><b>자동으로 찾아서 지우기</b> → 먼지·얼룩을 찾고 AI로 채운 뒤 검토 화면</li>
         <li>원 색: <b class="cRed">빨강</b> 먼지 · <b class="cBlue">파랑</b> 얼룩·자국 · <b class="cGreen">초록 점선</b> 그대로 둘 곳</li>
-        <li><b>먼지 크기</b>: 이보다 작은 점만 찾음 (슬라이더를 움직이면 사진에 크기 원 표시)</li>
+        <li><b>🧠 먼지 AI로 찾기</b>(시험, 기본 꺼짐): 내 보정 사진으로 배운 AI가 지울 먼지를 고름 → 잘못 찾는 곳이 줄지만 아주 작은 점은 덜 찾음. 민감도로 기준 조절</li>
+        <li><b>먼지 크기</b>(예전 방식일 때): 이보다 작은 점만 찾음 (슬라이더를 움직이면 사진에 크기 원 표시)</li>
         <li><b>민감도</b>: 높을수록 옅은 것까지 찾음 (너무 높으면 무늬까지 잡힘)</li>
         <li><b>박스 그림 빼고 찾기</b>(기본): 건프라와 바닥·매트에서만 찾음 → 그림이 안 망가지고 더 빠름</li>
         <li><b>얼룩</b>: 건프라 위는 안 찾음 (바닥 자국용)</li>

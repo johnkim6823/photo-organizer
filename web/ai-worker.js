@@ -16,7 +16,9 @@ async function loadOrt() {
 async function create(name, forceCPU) {
   await loadOrt();
   const cur = sess[name];
-  const buf = await (await fetch(`/api/model/file?name=${name}&t=${TOKEN}`)).arrayBuffer();
+  // dustnet은 프로그램 안에 들어 있음(약 0.9MB), 나머지는 처음 쓸 때 내려받은 파일
+  const url = name === 'dustnet' ? new URL('./models/dustnet.onnx', import.meta.url).href : `/api/model/file?name=${name}&t=${TOKEN}`;
+  const buf = await (await fetch(url)).arrayBuffer();
   let eps = ['wasm'], gpu = false;
   if (!forceCPU && navigator.gpu) {
     try { if (await navigator.gpu.requestAdapter()) { eps = ['webgpu', 'wasm']; gpu = true; } } catch { /* GPU 없음 */ }
@@ -67,7 +69,38 @@ async function lamaBatchRaw(s, imgs, masks) {
   return imgs.map((_, b) => y.slice(b * 3 * NN, (b + 1) * 3 * NN));
 }
 
+// 먼지 AI: 반 크기 RGBA(w×h) + 후보(0/1) 4채널 → 확률(0~255). 512칸 타일, 가장자리 32칸은 겹쳐서 보고 버림
+const DT = 512, DM = 32, DS = DT - 2 * DM;
+const c8 = v => (v + 7) & ~7;
+const dustOk = y => { for (let i = 0; i < y.length; i += 61) { const v = y[i]; if (!(v >= 0 && v <= 1)) return false; } return true; };
+async function dustRun(m, prog) {
+  const { d, c, w, h } = m, out = new Uint8Array(w * h);
+  const tw = w <= DT ? c8(w) : DT, th = h <= DT ? c8(h) : DT, N = tw * th;
+  const xs = [], ys = [];
+  for (let x = 0; x < w; x += w <= DT ? w : DS) xs.push(x);
+  for (let y = 0; y < h; y += h <= DT ? h : DS) ys.push(y);
+  const n = xs.length * ys.length; let k = 0, gpu = true;
+  const f = new Float32Array(4 * N);
+  for (const oy of ys) for (const ox of xs) {
+    const sx = w <= DT ? 0 : Math.max(0, Math.min(w - DT, ox - DM)), sy = h <= DT ? 0 : Math.max(0, Math.min(h - DT, oy - DM));
+    for (let y = 0; y < th; y++) {
+      const yy = Math.min(h - 1, sy + y);
+      for (let x = 0; x < tw; x++) {
+        const i = (yy * w + Math.min(w - 1, sx + x)) * 4, q = y * tw + x;
+        f[q] = d[i] / 255; f[N + q] = d[i + 1] / 255; f[2 * N + q] = d[i + 2] / 255; f[3 * N + q] = c[i >> 2];
+      }
+    }
+    const r = await runChecked('dustnet', se => ({ [se.inputNames[0]]: new ort.Tensor('float32', f, [1, 4, th, tw]) }), dustOk);
+    gpu = gpu && r.gpu;
+    const ex = Math.min(w, w <= DT ? w : ox + DS), ey = Math.min(h, h <= DT ? h : oy + DS);
+    for (let y = oy; y < ey; y++) for (let x = ox; x < ex; x++) out[y * w + x] = Math.round(r.y[(y - sy) * tw + (x - sx)] * 255);
+    prog(++k / n);
+  }
+  return { p: out, gpu, transfer: [out.buffer] };
+}
+
 const H = {
+  dust(m, prog) { return dustRun(m, prog); },
   init(m) { TOKEN = m.token; if (m.lamaB) lamaB = m.lamaB; },
   async prepare(m) { const s = await get(m.name); return { gpu: s.gpu }; },
   // 미리 준비: 받아 둔 모델의 세션을 만들고, GPU면 LaMa를 '여러 곳 한 번에' 크기로 한 번 돌려 봄
@@ -114,7 +147,7 @@ self.onmessage = e => {
   const m = e.data;
   queue = queue.then(async () => {
     try {
-      const r = await H[m.cmd](m);
+      const r = await H[m.cmd](m, v => self.postMessage({ id: m.id, prog: v }));
       if (!m.id) return;
       const transfer = (r && r.transfer) || [];
       if (r) delete r.transfer;

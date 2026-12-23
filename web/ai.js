@@ -1,4 +1,4 @@
-// AI 모델 실행 (onnxruntime-web, 가능하면 GPU) — ISNet 건프라 찾기, LaMa AI 지우개
+// AI 모델 실행 (onnxruntime-web, 가능하면 GPU) — ISNet 건프라 찾기, LaMa AI 지우개, dustnet 먼지·얼룩 찾기
 // 실제 계산은 일꾼(ai-worker.js)이 하고, 여기서는 모델 내려받기·진행 표시·일꾼 관리만 함
 let lastDev = '';
 const S = 1024;
@@ -52,8 +52,9 @@ function worker(ui) {
   if (!W) {
     W = new Worker(new URL('./ai-worker.js', import.meta.url), { type: 'module' });
     W.onmessage = e => {
-      const { id, ok, res, err } = e.data, c = calls.get(id);
+      const { id, ok, res, err, prog } = e.data, c = calls.get(id);
       if (!c) return;
+      if (prog !== undefined) { c.prog?.(prog); return; }
       calls.delete(id);
       if (ok) c.res(res); else c.rej(new Error(err));
       if (!calls.size) armIdle();
@@ -63,9 +64,9 @@ function worker(ui) {
   }
   return W;
 }
-function call(ui, cmd, data = {}, transfer = []) {
+function call(ui, cmd, data = {}, transfer = [], prog = null) {
   const w = worker(ui), id = ++seq;
-  return new Promise((res, rej) => { calls.set(id, { res, rej }); w.postMessage({ id, cmd, ...data }, transfer); });
+  return new Promise((res, rej) => { calls.set(id, { res, rej, prog }); w.postMessage({ id, cmd, ...data }, transfer); });
 }
 // CPU로 도는 PC는 AI가 잡은 메모리가 커서 1분, GPU면 3분 뒤에 일꾼을 끝냄
 function armIdle(ms) {
@@ -79,7 +80,7 @@ export function aiIdle() { if (W && !calls.size) armIdle(); }
 export function aiShutdown() { clearTimeout(idleT); if (!calls.size) dropWorker(); }
 
 async function prepare(ui, name) {
-  await ensureModel(ui, name);
+  if (name !== 'dustnet') await ensureModel(ui, name);   // dustnet은 프로그램 안에 있음
   if (!info[name]) {
     ui.busy(name === 'lama' ? 'AI 지우개 준비 중… (처음 한 번은 10~20초 걸려요)' : 'AI 준비 중… (처음 한 번은 조금 걸려요)');
     info[name] = await call(ui, 'prepare', { name });
@@ -95,11 +96,10 @@ export function warmup(ui) {
   if (warmed || !navigator.gpu) return warmed;
   warmed = (async () => {
     try { if (!await navigator.gpu.requestAdapter()) return; } catch { return; }
-    const names = [];
+    const names = ['dustnet'];
     for (const name of ['isnet', 'lama']) {
       try { if ((await ui.api('model?name=' + name)).status === 'ready') names.push(name); } catch { /* 나중에 */ }
     }
-    if (!names.length) return;
     try { const r = await call(ui, 'warm', { names }); Object.assign(info, r.info); lamaB = r.lamaB; } catch { /* 실제로 쓸 때 다시 */ }
   })();
   return warmed;
@@ -140,4 +140,14 @@ export async function runIsnet(baseCanvas, region, ui) {
   const prob = new Float32Array(N), sc = hi > lo ? 1 / (hi - lo) : 0;
   for (let i = 0; i < N; i++) prob[i] = (y[i] - lo) * sc;
   return prob;
+}
+
+// 먼지 AI: 반 크기 RGBA(d, w×h) + 예전 방식 후보(c, w×h 0/1) → 확률맵 Uint8Array(0~255). d·c는 일꾼에게 넘어감
+export async function runDustNet(d, c, w, h, ui) {
+  const st = await prepare(ui, 'dustnet');
+  const dev = st.gpu ? 'GPU' : 'CPU — 조금 걸려요';
+  ui.busy(`🧠 AI가 먼지·얼룩을 찾는 중… (${dev})`);
+  const r = await call(ui, 'dust', { d, c, w, h }, [d.buffer, c.buffer], v => ui.busy(`🧠 AI가 먼지·얼룩을 찾는 중… ${Math.round(v * 100)}% (${dev})`, Math.round(v * 100)));
+  lastDev = r.gpu ? 'GPU' : 'CPU'; info.dustnet = { gpu: r.gpu && st.gpu };
+  return r.p;
 }

@@ -214,6 +214,7 @@ details summary{cursor:pointer;color:var(--blue);font-size:13px}
 .sliders{display:flex;flex-direction:column;gap:6px;margin:8px 0}
 .sliders label{display:flex;flex-direction:column;font-size:12.5px;color:var(--sub);gap:2px}
 .sliders label.chk{flex-direction:row;align-items:center;gap:6px}
+.sliders label.chk.sub{padding-left:20px;font-size:12px}
 .edStage{flex:1;position:relative;background:var(--work);overflow:hidden}
 #edCanvas{position:absolute;inset:0;width:100%;height:100%;touch-action:none}
 .edZoom{position:absolute;left:10px;bottom:10px;display:flex;gap:6px;align-items:center;background:rgba(255,255,255,.92);border:1px solid var(--line);border-radius:8px;padding:4px 8px;font-size:12px}

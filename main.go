@@ -25,7 +25,7 @@ import (
 //go:embed web
 var webRoot embed.FS
 
-var appVersion = "2.11.1" // 시험용으로 -ldflags "-X main.appVersion=…"로 바꿀 수 있게 var
+var appVersion = "2.12.0" // 시험용으로 -ldflags "-X main.appVersion=…"로 바꿀 수 있게 var
 
 const (
 	appID    = "gunpla-photo-tool"

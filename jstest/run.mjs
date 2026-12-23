@@ -3,6 +3,7 @@ import { stainCore } from '../web/stain.js';
 import { setSpot, changedSpots, minmax, minmaxNaive, boxFilter } from '../web/imgproc.js';
 import { planWindows, prepWindow, compositeWindow, N as LN } from '../web/lama.js';
 import { train, predict, spotFeatures, harvest, diffMask, NF } from '../web/learn.js';
+import { halfRGBA, holesFromProb, fillHoles } from '../web/dustnet.js';
 import { rectToQuad, warp, findQuad, outSize, quadOk, findQuadEdges, edgePrep, scoreQuad } from '../web/persp.js';
 let fail = 0;
 const ok = (name, cond, info = '') => { console.log((cond ? 'PASS ' : 'FAIL ') + name + (info ? ' — ' + info : '')); if (!cond) fail++; };
@@ -192,6 +193,23 @@ function stats(buf, clean, wgt) {
   const b3 = img.slice(); for (let y = 100; y < 106; y++) for (let x = 100; x < 106; x++) b3[(y * w + x) * 4] = 0;
   const dm = diffMask(img, b3, w, h);
   ok('원본/보정본 비교: 지운 곳을 찾음', dm && dm.mask[103 * w + 103] === 1 && dm.mask[300 * w + 300] === 0);
+}
+
+// 먼지 AI 보조: 반 크기, 확률→구멍, 구멍 메우기
+{
+  const W = 64, H = 48, b = new Uint8ClampedArray(W * H * 4);
+  for (let q = 0; q < W * H; q++) { b[q * 4] = 100 + (q % W); b[q * 4 + 1] = 80; b[q * 4 + 2] = 60; b[q * 4 + 3] = 255; }
+  const hv = halfRGBA(b, W, H);
+  ok('먼지AI 반 크기', hv.w === 32 && hv.h === 24 && hv.d[0] === 101 && hv.d[4] === 103, `${hv.d[0]},${hv.d[4]}`);
+  const p = new Uint8Array(32 * 24); p[10 * 32 + 10] = 200; p[5 * 32 + 5] = 40;
+  const sel = holesFromProb(p, 32, 24, W, H, 0.5, 1);
+  let cnt = 0; for (const v of sel) cnt += v;
+  ok('먼지AI 구멍 (0.5 넘는 곳만, 1칸 넓힘)', cnt === 16 && sel[20 * W + 20] && !sel[10 * W + 10], 'n=' + cnt);
+  const dirty = b.slice(); for (let y = 19; y < 23; y++) for (let x = 19; x < 23; x++) { const i = (y * W + x) * 4; dirty[i] = 255; dirty[i + 1] = 255; dirty[i + 2] = 255; }
+  fillHoles(dirty, W, H, sel);
+  let err = 0, outside = 0;
+  for (let q = 0; q < W * H; q++) { const i = q * 4; if (sel[q]) err = Math.max(err, Math.abs(dirty[i] - b[i]), Math.abs(dirty[i + 1] - 80)); else if (dirty[i] !== b[i]) outside++; }
+  ok('먼지AI 구멍 메우기 (주변 색, 밖은 그대로)', err <= 3 && outside === 0, `err=${err} outside=${outside}`);
 }
 console.log(fail ? `\n실패 ${fail}개` : '\n모두 통과');
 process.exit(fail ? 1 : 0);
