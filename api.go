@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -8,9 +9,11 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -102,7 +105,7 @@ func (s *Server) apiInit(w http.ResponseWriter, r *http.Request) {
 	s.mu.Lock()
 	st := s.settings
 	s.mu.Unlock()
-	var recent []string
+	recent := []string{} // 비어 있어도 null이 아니라 []로 보내야 화면에서 오류가 안 남
 	for _, p := range st.Recent {
 		if dirExists(p) {
 			recent = append(recent, p)
@@ -139,7 +142,7 @@ func (s *Server) apiLs(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "폴더를 열 수 없어요: "+err.Error())
 		return
 	}
-	var dirs []dirEntryOut
+	dirs := []dirEntryOut{} // 비어 있어도 []로 보냄
 	images := 0
 	for _, e := range ents {
 		n := e.Name()
@@ -185,9 +188,13 @@ func (s *Server) apiLs(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) apiPickFolder(w http.ResponseWriter, r *http.Request) {
-	var req struct{ Initial string }
+	var req struct {
+		Initial string
+		Title   string
+		New     bool // 새 폴더 만들기 단추
+	}
 	_ = json.NewDecoder(r.Body).Decode(&req)
-	p, err := pickFolder(req.Initial)
+	p, err := pickFolder(req.Initial, req.Title, req.New)
 	if err != nil {
 		writeErr(w, 500, err.Error())
 		return
@@ -255,7 +262,7 @@ func (s *Server) apiScan(w http.ResponseWriter, r *http.Request) {
 	s.mu.Unlock()
 	s.saveSettings()
 
-	var out []folderOut
+	out := []folderOut{}
 	if fi := s.folderInfo(root, true); fi.Count+fi.Unselected > 0 {
 		out = append(out, fi)
 	}
@@ -328,7 +335,7 @@ func (s *Server) apiFolder(w http.ResponseWriter, r *http.Request) {
 	if lay.New {
 		srcs = append(srcs, src{dir: filepath.Join(p, lay.Sel), inSel: true})
 	}
-	var items []itemOut
+	items := []itemOut{}
 	for _, sd := range srcs {
 		for _, e := range listImages(sd.dir) {
 			fp := filepath.Join(sd.dir, e.Name())
@@ -340,6 +347,9 @@ func (s *Server) apiFolder(w http.ResponseWriter, r *http.Request) {
 			items = append(items, it)
 		}
 	}
+	// 백신이 검사 중이라 안 열리는 사진 때문에 목록 전체가 멈추지 않게 1.5초까지만 기다림 (빠진 날짜·크기는 화면이 조금 뒤 다시 물어봄)
+	infoBy := time.Now().Add(1500 * time.Millisecond)
+	var late atomic.Bool
 	var wg sync.WaitGroup
 	sem := make(chan struct{}, 8)
 	for i := range items {
@@ -348,8 +358,10 @@ func (s *Server) apiFolder(w http.ResponseWriter, r *http.Request) {
 			defer wg.Done()
 			sem <- struct{}{}
 			defer func() { <-sem }()
-			if info, err := readImageInfo(items[i].Path); err == nil {
+			if info, err := s.infos.get(items[i].Path, max(time.Millisecond, time.Until(infoBy))); err == nil {
 				items[i].Date, items[i].W, items[i].H = info.Date, info.W, info.H
+			} else if err == errLate {
+				late.Store(true)
 			}
 			if e, ok := s.edits.Get(items[i].Path); ok {
 				items[i].Edited = e.Stamp
@@ -360,8 +372,20 @@ func (s *Server) apiFolder(w http.ResponseWriter, r *http.Request) {
 		}(i)
 	}
 	wg.Wait()
+	// 화면에 나오는 차례(고른 사진 → 새 사진 → 미선택)로 미리보기를 뒤에서 만들어 둠
+	var warm [3][]string
+	for _, it := range items {
+		k := 1
+		if it.InSel {
+			k = 0
+		} else if it.InSub {
+			k = 2
+		}
+		warm[k] = append(warm[k], it.Path)
+	}
+	s.warmThumbs(slices.Concat(warm[:]...))
 	writeJSON(w, map[string]any{
-		"path": p, "items": items, "processed": lay.Processed, "draft": draft, "hasLog": lay.HasLog,
+		"path": p, "items": items, "late": late.Load(), "processed": lay.Processed, "draft": draft, "hasLog": lay.HasLog,
 		"lastKind": lay.LastKind, "legacy": lay.Legacy, "dirs": lay.dirNames, "unselectedDir": lay.Und,
 	})
 }
@@ -396,20 +420,24 @@ func (s *Server) apiFile(w http.ResponseWriter, r *http.Request) {
 			ct = "image/jpeg"
 		}
 	}
-	f, err := os.Open(serve)
+	// 한 번에 읽고 바로 닫음 → 화면이 사진을 받는 동안에도 저장(이름 바꾸기)이 막히지 않음
+	fi, err := os.Stat(serve)
 	if err != nil {
 		writeErr(w, 404, "파일이 없어요")
 		return
 	}
-	defer f.Close()
-	fi, _ := f.Stat()
+	data, err := s.photos.get(serve, 0)
+	if err != nil {
+		writeErr(w, 404, "파일을 읽지 못했어요")
+		return
+	}
 	w.Header().Set("Content-Type", ct)
 	if r.URL.Query().Get("v") != "" {
 		w.Header().Set("Cache-Control", "private, max-age=3600")
 	} else {
 		w.Header().Set("Cache-Control", "no-cache")
 	}
-	http.ServeContent(w, r, "", fi.ModTime(), f)
+	http.ServeContent(w, r, "", fi.ModTime(), bytes.NewReader(data))
 }
 
 func (s *Server) apiThumb(w http.ResponseWriter, r *http.Request) {
@@ -418,7 +446,9 @@ func (s *Server) apiThumb(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 403, "접근할 수 없는 경로")
 		return
 	}
+	s.thumbWant.Add(1)
 	data, err := s.thumbnail(p)
+	s.thumbWant.Add(-1)
 	if err != nil {
 		writeErr(w, 415, err.Error())
 		return

@@ -79,29 +79,49 @@ func (es *EditStore) Get(path string) (EditEntry, bool) {
 	return e, ok
 }
 
-func (es *EditStore) Remove(path string) {
+// 여러 장을 지워도 목록 파일은 한 번만 씀
+func (es *EditStore) Remove(paths ...string) {
 	es.mu.Lock()
 	defer es.mu.Unlock()
-	if e, ok := es.m[normKey(path)]; ok {
-		os.Remove(e.File)
-		delete(es.m, normKey(path))
-		es.persistLocked()
+	var files []string
+	for _, p := range paths {
+		if e, ok := es.m[normKey(p)]; ok {
+			files = append(files, e.File)
+			delete(es.m, normKey(p))
+		}
 	}
+	if len(files) == 0 {
+		return
+	}
+	es.persistLocked()
+	_ = eachFile(len(files), func(i int) error { os.Remove(files[i]); return nil })
 }
 
 // 파일 이름이 바뀌었을 때 보정 대기 항목도 따라가게
-func (es *EditStore) Rekey(from, to string) {
+func (es *EditStore) Rekey(from, to string) { es.RekeyAll(map[string]string{from: to}) }
+
+// 여러 장의 이름이 서로 맞바뀌어도(1번↔2번) 섞이지 않게, 모두 꺼낸 뒤 새 이름으로 넣음
+func (es *EditStore) RekeyAll(pairs map[string]string) {
 	es.mu.Lock()
 	defer es.mu.Unlock()
-	if e, ok := es.m[normKey(from)]; ok {
-		if old, ok := es.m[normKey(to)]; ok && old.File != e.File {
+	var moved []EditEntry
+	for from, to := range pairs {
+		if e, ok := es.m[normKey(from)]; ok {
+			delete(es.m, normKey(from))
+			e.Path = to
+			moved = append(moved, e)
+		}
+	}
+	if len(moved) == 0 {
+		return
+	}
+	for _, e := range moved {
+		if old, ok := es.m[normKey(e.Path)]; ok && old.File != e.File {
 			os.Remove(old.File) // 덮어쓰는 쪽(더 최근 보정)만 남김
 		}
-		delete(es.m, normKey(from))
-		e.Path = to
-		es.m[normKey(to)] = e
-		es.persistLocked()
+		es.m[normKey(e.Path)] = e
 	}
+	es.persistLocked()
 }
 
 func (es *EditStore) CountUnder(dir string) int {

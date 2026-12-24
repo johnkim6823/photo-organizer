@@ -25,7 +25,7 @@ import (
 //go:embed web
 var webRoot embed.FS
 
-var appVersion = "2.12.0" // 시험용으로 -ldflags "-X main.appVersion=…"로 바꿀 수 있게 var
+var appVersion = "2.13.0" // 시험용으로 -ldflags "-X main.appVersion=…"로 바꿀 수 있게 var
 
 const (
 	appID    = "gunpla-photo-tool"
@@ -33,12 +33,14 @@ const (
 )
 
 type Settings struct {
-	SelectedDir   string   `json:"selectedDir"`
-	UnselectedDir string   `json:"unselectedDir"`
-	BackupDir     string   `json:"backupDir"`
-	Recent        []string `json:"recent"`
-	StartDir      string   `json:"startDir"` // 처음 화면에서 시작할 폴더 (비면 가장 최근에 연 폴더)
-	Layout        int      `json:"layout"`   // 2: 고른 사진도 하위 폴더('선택된 사진')에 모으는 구조
+	SelectedDir   string            `json:"selectedDir"`
+	UnselectedDir string            `json:"unselectedDir"`
+	BackupDir     string            `json:"backupDir"`
+	Recent        []string          `json:"recent"`
+	StartDir      string            `json:"startDir"`           // 처음 화면에서 시작할 폴더 (비면 가장 최근에 연 폴더)
+	Layout        int               `json:"layout"`             // 2: 고른 사진도 하위 폴더('선택된 사진')에 모으는 구조
+	CopyTo        map[string]string `json:"copyTo,omitempty"`   // 선택된 사진만 따로 모을 곳: 작업 폴더의 위 폴더 → 넣을 폴더
+	CopyAuto      bool              `json:"copyAuto,omitempty"` // 저장할 때 함께 복사
 }
 
 // 기본 폴더 이름: 폴더 안을 '선택된 사진 / 미선택 사진 / 원본' 세 갈래로 정리
@@ -66,10 +68,15 @@ type Server struct {
 	quitOnce      sync.Once
 	busy          int32
 
-	thumbSem chan struct{}
-	edits    *EditStore
-	models   map[string]*ModelMgr
-	opMu     sync.Mutex
+	thumbSem  chan struct{}
+	thumbRun  thumbFlight
+	warmGen   atomic.Int64 // 미리보기 미리 만들기: 다른 폴더를 열면 바뀜
+	thumbWant atomic.Int32 // 화면이 지금 기다리는 미리보기 수
+	edits     *EditStore
+	models    map[string]*ModelMgr
+	photos    lateCache[[]byte]  // 읽어 둔 사진 파일
+	infos     lateCache[imgInfo] // 읽어 둔 촬영 날짜·크기
+	opMu      sync.Mutex
 }
 
 func main() {
@@ -150,6 +157,8 @@ func newServer(dataDir string) *Server {
 		thumbSem: make(chan struct{}, min(8, max(2, runtime.NumCPU()))),
 		lastZero: time.Now(),
 	}
+	s.photos.load, s.photos.cost = os.ReadFile, func(b []byte) int64 { return int64(len(b)) }
+	s.infos.load = readImageInfo
 	s.settings = Settings{SelectedDir: defSelDir, UnselectedDir: defUnselDir, BackupDir: defBkDir} // Layout은 파일에 없으면 0
 	_ = readJSONFile(filepath.Join(dataDir, "settings.json"), &s.settings)
 	if s.settings.Layout < 2 { // 예전 설정: 기본 이름이던 '보정 전 원본'은 새 이름 '원본'으로
@@ -291,6 +300,8 @@ func (s *Server) routes() http.Handler {
 		"openexplorer":   s.apiOpenExplorer,
 		"export/prepare": s.apiExportPrepare,
 		"export":         s.apiExport,
+		"copyout":        s.apiCopyOut,
+		"copyout/target": s.apiCopyTarget,
 	}
 	for p, h := range api {
 		mux.HandleFunc("/api/"+p, s.auth(h))
@@ -412,11 +423,25 @@ func writeJSONFile(p string, v any) error {
 	if err != nil {
 		return err
 	}
+	return writeFileSafe(p, b)
+}
+
+// 줄바꿈 없이 짧게 (학습 기록처럼 큰 파일용)
+func writeJSONCompact(p string, v any) error {
+	b, err := json.Marshal(v)
+	if err != nil {
+		return err
+	}
+	return writeFileSafe(p, b)
+}
+
+// 임시 파일에 다 쓴 뒤 바꿔치기 → 쓰다가 멈춰도 예전 파일이 남음
+func writeFileSafe(p string, b []byte) error {
 	tmp := p + ".tmp"
 	if err := os.WriteFile(tmp, b, 0o644); err != nil {
 		return err
 	}
-	return os.Rename(tmp, p)
+	return renameRetry(tmp, p)
 }
 
 func (s *Server) saveSettings() {
@@ -488,7 +513,7 @@ func (s *Server) apiQuit(w http.ResponseWriter, r *http.Request) {
 func (s *Server) apiOpenExplorer(w http.ResponseWriter, r *http.Request) {
 	var req struct{ Path string }
 	_ = json.NewDecoder(r.Body).Decode(&req)
-	if !s.inRoot(req.Path) {
+	if !s.inRoot(req.Path) && !s.inCopyTarget(req.Path) {
 		writeErr(w, 400, "잘못된 경로")
 		return
 	}

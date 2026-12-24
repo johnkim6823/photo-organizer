@@ -231,6 +231,11 @@ details summary{cursor:pointer;color:var(--blue);font-size:13px}
 
 .afterSave{display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-top:10px;padding:12px;border:1px solid var(--line);border-radius:4px;background:#fafafa}
 .afterSave .note{flex-basis:100%}
+.copyBox{margin-top:12px;padding:10px 14px;border:1px solid var(--line);border-radius:4px;background:#fafafa;font-size:14px;line-height:1.6}
+.copyHead{display:flex;justify-content:space-between;gap:12px;flex-wrap:wrap}
+.copyHead label{cursor:pointer}
+.copyTo{word-break:break-all}
+.copyBox .row{margin-top:8px}
 
 /* 인스타용 내보내기 */
 .exOpts label{display:flex;align-items:center;gap:6px;font-size:13px}
@@ -416,6 +421,7 @@ button.danger:hover{background:#a52314;border-color:#a52314;color:#fff}
 .edNav .tx{font-size:12.5px}
 .edNav.prev{left:12px}.edNav.next{right:12px}
 .edNav[hidden]{display:none}
+#editor.loading .edNav{z-index:6} /* 불러오는 중에도 이전·다음으로 넘어갈 수 있게 */
 #editor.reviewing .edNav{display:none}
 .edNavPos{margin-left:10px;padding:2px 10px;border-radius:999px;border:1.5px solid var(--blue);
   background:color-mix(in srgb,var(--blue) 10%,#fff);font-weight:700;font-size:13.5px;color:var(--blue-dark,#0b5c56)}

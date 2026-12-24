@@ -154,36 +154,61 @@ func checkNames(n dirNames) error {
 	return nil
 }
 
-// 계획한 이동을 2단계(임시 이름 → 최종 이름)로 실행. 하나라도 실패하면 모두 원래대로 돌리고 새로 만든 폴더도 지움.
+// 계획한 이동을 실행. 하나라도 실패하면 모두 원래대로 돌리고 새로 만든 폴더도 지움.
+// 지금 자리가 다른 사진의 새 자리와 겹치는 사진만 먼저 임시 이름으로 비켜 두고(1단계), 나머지는 새 자리로 바로 옮김(2단계).
 // 임시 이름의 번호(i)는 기록(Moves)의 순서와 같아야 함 — 도중에 멈췄을 때 되돌리기가 임시 파일을 찾음.
 func runOps(ops []planOp, mkdirs []string) error {
 	tag := fmt.Sprintf("%x", time.Now().UnixNano())
-	done1 := 0
-	fail := func(done2 int) {
-		rollback(ops, done1, done2)
+	targets := make(map[string]bool, len(ops))
+	for _, op := range ops {
+		targets[normKey(op.To)] = true
+	}
+	st := make([]opState, len(ops))
+	for i := range ops {
+		if targets[normKey(ops[i].From)] {
+			ops[i].tmp = filepath.Join(filepath.Dir(ops[i].From), fmt.Sprintf(".~gpt_%s_%d.tmp", tag, i))
+		}
+	}
+	fail := func() {
+		rollback(ops, st)
 		for i := len(mkdirs) - 1; i >= 0; i-- {
 			_ = os.Remove(mkdirs[i])
 		}
 	}
-	for i := range ops {
-		ops[i].tmp = filepath.Join(filepath.Dir(ops[i].From), fmt.Sprintf(".~gpt_%s_%d.tmp", tag, i))
-		if err := os.Rename(ops[i].From, ops[i].tmp); err != nil {
-			fail(0)
+	err := eachFile(len(ops), func(i int) error {
+		if ops[i].tmp == "" {
+			return nil
+		}
+		if err := renameRetry(ops[i].From, ops[i].tmp); err != nil {
 			return fmt.Errorf("이름을 바꾸지 못했어요 (%s): %v — 다른 프로그램에서 열려 있지 않은지 확인해 주세요", filepath.Base(ops[i].From), err)
 		}
-		done1++
+		st[i] = opParked
+		return nil
+	})
+	if err != nil {
+		fail()
+		return err
 	}
 	for _, d := range mkdirs {
 		if err := os.MkdirAll(d, 0o755); err != nil {
-			fail(0)
+			fail()
 			return fmt.Errorf("'%s' 폴더를 만들지 못했어요: %v", filepath.Base(d), err)
 		}
 	}
-	for i := range ops {
-		if err := os.Rename(ops[i].tmp, ops[i].To); err != nil {
-			fail(i)
-			return fmt.Errorf("이름을 바꾸지 못했어요 (%s): %v", filepath.Base(ops[i].To), err)
+	err = eachFile(len(ops), func(i int) error {
+		from := ops[i].From
+		if ops[i].tmp != "" {
+			from = ops[i].tmp
 		}
+		if err := renameRetry(from, ops[i].To); err != nil {
+			return fmt.Errorf("이름을 바꾸지 못했어요 (%s): %v — 다른 프로그램에서 열려 있지 않은지 확인해 주세요", filepath.Base(ops[i].From), err)
+		}
+		st[i] = opMoved
+		return nil
+	})
+	if err != nil {
+		fail()
+		return err
 	}
 	return nil
 }
@@ -222,9 +247,7 @@ func (s *Server) followMoves(folder string, pairs map[string]string) {
 	if len(pairs) == 0 {
 		return
 	}
-	for from, to := range pairs {
-		s.edits.Rekey(from, to)
-	}
+	s.edits.RekeyAll(pairs)
 	s.mu.Lock()
 	d, ok := s.drafts[normKey(folder)]
 	if ok {

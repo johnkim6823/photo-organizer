@@ -1,10 +1,10 @@
 package main
 
 import (
-	"bufio"
 	"bytes"
 	"crypto/sha1"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"image"
 	"image/color"
@@ -14,6 +14,9 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"sync"
+	"sync/atomic"
+	"time"
 )
 
 const thumbMax = 560
@@ -35,28 +38,107 @@ func (s *Server) thumbnail(p string) ([]byte, error) {
 	if b, err := os.ReadFile(cache); err == nil {
 		return b, nil
 	}
-	s.thumbSem <- struct{}{}
-	defer func() { <-s.thumbSem }()
-	if b, err := os.ReadFile(cache); err == nil {
+	return s.thumbRun.do(cache, func() ([]byte, error) {
+		if b, err := os.ReadFile(cache); err == nil {
+			return b, nil
+		}
+		data, err := s.photos.get(src, 0) // 오래 걸릴 수 있으니 차례(thumbSem)를 잡기 전에 읽음
+		if err != nil {
+			return nil, err
+		}
+		s.thumbSem <- struct{}{}
+		defer func() { <-s.thumbSem }()
+		b, err := makeThumbFrom(data)
+		if err != nil {
+			return nil, err
+		}
+		_ = os.MkdirAll(dir, 0o755)
+		_ = os.WriteFile(cache, b, 0o644)
 		return b, nil
+	})
+}
+
+// 같은 미리보기를 화면과 '미리 만들기'가 동시에 달라고 하면 한 번만 만들고 결과를 나눠 씀
+type thumbFlight struct {
+	mu sync.Mutex
+	m  map[string]*thumbCall
+}
+type thumbCall struct {
+	done chan struct{}
+	b    []byte
+	err  error
+}
+
+func (t *thumbFlight) do(key string, f func() ([]byte, error)) ([]byte, error) {
+	t.mu.Lock()
+	if c, ok := t.m[key]; ok {
+		t.mu.Unlock()
+		<-c.done
+		return c.b, c.err
 	}
-	b, err := makeThumb(src)
-	if err != nil {
-		return nil, err
+	if t.m == nil {
+		t.m = map[string]*thumbCall{}
 	}
-	_ = os.MkdirAll(dir, 0o755)
-	_ = os.WriteFile(cache, b, 0o644)
-	return b, nil
+	c := &thumbCall{done: make(chan struct{}), err: errors.New("미리보기를 만들지 못했어요")}
+	t.m[key] = c
+	t.mu.Unlock()
+	defer func() {
+		t.mu.Lock()
+		delete(t.m, key)
+		t.mu.Unlock()
+		close(c.done)
+	}()
+	c.b, c.err = f()
+	return c.b, c.err
+}
+
+// 연 폴더의 미리보기를 뒤에서 차례로 만들어 둠 → 아래로 내려도 바로 보임. 다른 폴더를 열거나 저장하면 멈춤.
+// 화면이 기다리는 미리보기가 있으면(thumbWant) 그것이 끝날 때까지 쉼
+func (s *Server) warmThumbs(paths []string) {
+	gen := s.warmGen.Add(1)
+	stopped := func() bool { return s.warmGen.Load() != gen || atomic.LoadInt32(&s.busy) > 0 }
+	go func() {
+		time.Sleep(400 * time.Millisecond) // 화면에 보이는 것부터 달라고 할 시간
+		// 먼저 사진 파일을 읽어 둠 (0.1~0.2초면 끝남) → 나중에 백신이 검사하느라 막아도 바로 보여 줄 수 있음
+		_ = eachFile(len(paths), func(i int) error {
+			if !stopped() && !s.photos.full() {
+				src := paths[i]
+				if e, ok := s.edits.Get(src); ok {
+					src = e.File
+				}
+				_, _ = s.photos.get(src, 2*time.Second)
+			}
+			return nil
+		})
+		var next atomic.Int64
+		for w := 0; w < max(1, cap(s.thumbSem)/2); w++ {
+			go func() {
+				for {
+					for s.thumbWant.Load() > 0 && !stopped() {
+						time.Sleep(15 * time.Millisecond)
+					}
+					i := int(next.Add(1)) - 1
+					if i >= len(paths) || stopped() {
+						return
+					}
+					_, _ = s.thumbnail(paths[i])
+				}
+			}()
+		}
+	}()
 }
 
 func makeThumb(path string) ([]byte, error) {
-	info, _ := readImageInfo(path)
-	f, err := os.Open(path)
+	data, err := os.ReadFile(path)
 	if err != nil {
 		return nil, err
 	}
-	defer f.Close()
-	img, _, err := image.Decode(bufio.NewReaderSize(f, 256<<10))
+	return makeThumbFrom(data)
+}
+
+func makeThumbFrom(data []byte) ([]byte, error) {
+	info, _ := readJPEGInfoBytes(data) // JPEG가 아니면 방향 정보 없음
+	img, _, err := image.Decode(bytes.NewReader(data))
 	if err != nil {
 		return nil, fmt.Errorf("미리보기를 만들 수 없는 형식이에요")
 	}
@@ -82,37 +164,50 @@ func downscale(src image.Image, maxSide int) *image.RGBA {
 	n := ow * oh
 	sy, scb, scr, cnt := make([]uint32, n), make([]uint32, n), make([]uint32, n), make([]uint32, n)
 	xmap := make([]int, W)
-	for x := 0; x < W; x++ {
+	xs := make([]int, ow+1) // 결과 한 칸이 맡는 원본 가로 범위: xs[o] ~ xs[o+1]
+	for x := W - 1; x >= 0; x-- {
 		xmap[x] = x * ow / W
+		xs[xmap[x]] = x
 	}
+	xs[ow] = W
 	if yc, ok := src.(*image.YCbCr); ok {
+		sx, sy2 := uint(0), 0 // 색 평면이 가로·세로로 얼마나 줄어 있는지
+		switch yc.SubsampleRatio {
+		case image.YCbCrSubsampleRatio420:
+			sx, sy2 = 1, 1
+		case image.YCbCrSubsampleRatio422:
+			sx = 1
+		case image.YCbCrSubsampleRatio440:
+			sy2 = 1
+		case image.YCbCrSubsampleRatio411:
+			sx = 2
+		case image.YCbCrSubsampleRatio410:
+			sx, sy2 = 2, 1
+		}
 		for y := 0; y < H; y++ {
 			row := (y * oh / H) * ow
-			yo := y * yc.YStride
-			var crow int
-			switch yc.SubsampleRatio {
-			case image.YCbCrSubsampleRatio420, image.YCbCrSubsampleRatio440:
-				crow = (y / 2) * yc.CStride
-			default:
-				crow = y * yc.CStride
-			}
-			for x := 0; x < W; x++ {
-				var ci int
-				switch yc.SubsampleRatio {
-				case image.YCbCrSubsampleRatio420, image.YCbCrSubsampleRatio422:
-					ci = crow + x/2
-				case image.YCbCrSubsampleRatio411:
-					ci = crow + x/4
-				case image.YCbCrSubsampleRatio410:
-					ci = (y/2)*yc.CStride + x/4
-				default:
-					ci = crow + x
+			yr := yc.Y[y*yc.YStride:][:W]
+			c0 := (y >> sy2) * yc.CStride
+			br, rr := yc.Cb[c0:], yc.Cr[c0:]
+			for o := 0; o < ow; o++ {
+				a, z := xs[o], xs[o+1]
+				var ty, tb, tr uint32
+				for _, v := range yr[a:z] {
+					ty += uint32(v)
 				}
-				o := row + xmap[x]
-				sy[o] += uint32(yc.Y[yo+x])
-				scb[o] += uint32(yc.Cb[ci])
-				scr[o] += uint32(yc.Cr[ci])
-				cnt[o]++
+				for x := a; x < z; {
+					c := x >> sx
+					e := min((c+1)<<sx, z)
+					k := uint32(e - x)
+					tb += uint32(br[c]) * k
+					tr += uint32(rr[c]) * k
+					x = e
+				}
+				q := row + o
+				sy[q] += ty
+				scb[q] += tb
+				scr[q] += tr
+				cnt[q] += uint32(z - a)
 			}
 		}
 		out := image.NewRGBA(image.Rect(0, 0, ow, oh))

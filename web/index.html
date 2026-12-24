@@ -223,6 +223,17 @@
     </div>
     <details id="planDetails"><summary>바뀌는 파일 목록 보기</summary>
       <div class="planBox"><table id="planTable"></table></div></details>
+    <div id="copyBox" class="copyBox">
+      <div class="copyHead"><b>📤 선택된 사진만 따로 모으기</b>
+        <label id="copyAutoBox"><input type="checkbox" id="copyAuto"> 저장할 때 함께 복사</label></div>
+      <div id="copyTo" class="copyTo"></div>
+      <div id="copyInfo" class="note"></div>
+      <div class="row">
+        <button id="btnCopyNow" class="small">지금 복사하기</button>
+        <button id="btnCopyPick" class="small">📁 넣을 폴더 고르기</button>
+        <button id="btnCopyOpen" class="small">📂 모은 폴더 열기</button>
+      </div>
+    </div>
     <div id="saveProgress" class="progress" hidden><div></div></div>
     <div id="saveMsg"></div>
     <div class="row" style="margin-top:12px">
