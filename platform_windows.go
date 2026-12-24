@@ -5,6 +5,7 @@ package main
 import (
 	"encoding/base64"
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -64,6 +65,8 @@ var (
 	procGetDrives    = kernel32.NewProc("GetLogicalDrives")
 	procGetDriveType = kernel32.NewProc("GetDriveTypeW")
 	procSetErrorMode = kernel32.NewProc("SetErrorMode")
+	procCopyFile     = kernel32.NewProc("CopyFileW")
+	procFileOp       = syscall.NewLazyDLL("shell32.dll").NewProc("SHFileOperationW")
 )
 
 func init() {
@@ -150,18 +153,70 @@ func setFileTimes(p string, t fileTimes) error {
 	return syscall.SetFileTime(h, &t.C, &t.A, &t.M)
 }
 
+// 탐색기로 복사한 것과 똑같이 복사 (파일에 붙은 표시와 날짜까지 그대로). 이미 있으면 실패
+func copyPhoto(from, to string) error {
+	f, err := syscall.UTF16PtrFromString(from)
+	if err != nil {
+		return err
+	}
+	t, err := syscall.UTF16PtrFromString(to)
+	if err != nil {
+		return err
+	}
+	if r, _, e := procCopyFile.Call(uintptr(unsafe.Pointer(f)), uintptr(unsafe.Pointer(t)), 1); r == 0 {
+		return e
+	}
+	return nil
+}
+
+type shFileOp struct {
+	hwnd     uintptr
+	fn       uint32
+	from, to *uint16
+	flags    uint16
+	aborted  int32
+	names    uintptr
+	title    *uint16
+}
+
+// 휴지통으로 보내기. 휴지통이 없는 드라이브(USB·네트워크)에서는 바로 지워져 버리므로 하지 않음
+func recycleFiles(files []string) error {
+	var list []uint16
+	for _, f := range files {
+		root, err := syscall.UTF16PtrFromString(filepath.VolumeName(f) + `\`)
+		if err != nil {
+			return err
+		}
+		if t, _, _ := procGetDriveType.Call(uintptr(unsafe.Pointer(root))); t != 3 {
+			return errors.New("휴지통이 없는 드라이브")
+		}
+		u, err := syscall.UTF16FromString(f)
+		if err != nil {
+			return err
+		}
+		list = append(list, u...)
+	}
+	list = append(list, 0)
+	// 삭제(3) · 되돌리기 가능(0x40) · 물어보지 않음(0x10) · 진행 창 없음(0x4) · 오류 창 없음(0x400) · 바로 지워질 것 같으면 경고(0x4000)
+	op := shFileOp{fn: 3, from: &list[0], flags: 0x40 | 0x10 | 0x4 | 0x400 | 0x4000}
+	if r, _, _ := procFileOp.Call(uintptr(unsafe.Pointer(&op))); r != 0 || op.aborted != 0 {
+		return fmt.Errorf("SHFileOperation %#x", r)
+	}
+	return nil
+}
+
 func nativePickerAvailable() bool { return true }
 
 // 윈도우 기본 폴더 선택 창 (PowerShell + WinForms)
-func pickFolder(initial string) (string, error) {
+func pickFolder(initial, title string, newDir bool) (string, error) {
 	out := filepath.Join(os.TempDir(), "gpt_pick_"+itoa64(time.Now().UnixNano())+".txt")
 	defer os.Remove(out)
 	script := `
 Add-Type -AssemblyName System.Windows.Forms
 [System.Windows.Forms.Application]::EnableVisualStyles()
 $f = New-Object System.Windows.Forms.FolderBrowserDialog
-$f.Description = '사진 폴더를 선택하세요'
-$f.ShowNewFolderButton = $false
+$f.Description = $env:GPT_TITLE
+$f.ShowNewFolderButton = $env:GPT_NEW -eq '1'
 if ($env:GPT_INIT -and (Test-Path -LiteralPath $env:GPT_INIT)) { $f.SelectedPath = $env:GPT_INIT }
 $o = New-Object System.Windows.Forms.Form
 $o.TopMost = $true; $o.ShowInTaskbar = $false; $o.Opacity = 0
@@ -173,6 +228,13 @@ if ($r -eq [System.Windows.Forms.DialogResult]::OK) {
   [IO.File]::WriteAllText($env:GPT_OUT, $f.SelectedPath, (New-Object System.Text.UTF8Encoding($false)))
 }
 `
+	if title == "" {
+		title = "사진 폴더를 선택하세요"
+	}
+	allowNew := "0"
+	if newDir {
+		allowNew = "1"
+	}
 	u := utf16.Encode([]rune(script))
 	b := make([]byte, len(u)*2)
 	for i, v := range u {
@@ -180,7 +242,7 @@ if ($r -eq [System.Windows.Forms.DialogResult]::OK) {
 	}
 	cmd := hiddenCmd("powershell.exe", "-NoProfile", "-STA", "-ExecutionPolicy", "Bypass", "-WindowStyle", "Hidden",
 		"-EncodedCommand", base64.StdEncoding.EncodeToString(b))
-	cmd.Env = append(os.Environ(), "GPT_INIT="+initial, "GPT_OUT="+out)
+	cmd.Env = append(os.Environ(), "GPT_INIT="+initial, "GPT_OUT="+out, "GPT_TITLE="+title, "GPT_NEW="+allowNew)
 	if err := cmd.Run(); err != nil {
 		return "", errors.New("폴더 선택 창을 열지 못했어요. 아래 목록에서 골라 주세요")
 	}

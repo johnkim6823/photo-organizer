@@ -496,6 +496,7 @@ func TestRealLegacyFolders(t *testing.T) {
 		var gotRel, expRel []string
 		for p, c := range expect {
 			r, _ := filepath.Rel(f, p)
+			r = filepath.ToSlash(r)
 			expRel = append(expRel, r)
 			if content(p) != c {
 				t.Errorf("%s: %s has %q want %q", name, r, content(p), c)

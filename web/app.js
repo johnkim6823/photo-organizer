@@ -1,4 +1,5 @@
 import { openEditor } from './editor.js';
+import { toJpeg } from './jpeg.js';
 
 const TOKEN = document.querySelector('meta[name=token]').content;
 const IG_MAX = 20;
@@ -260,6 +261,7 @@ function renderFolders() {
 }
 $('#folderFilter').oninput = renderFolders;
 
+const preload = url => new Promise(r => { const im = new Image(); im.fetchPriority = 'high'; im.onload = im.onerror = r; im.src = url; });
 async function openFolder(f) {
   S.cur = f; renderFolders();
   try { localStorage.setItem(LAST_KEY, f.path); } catch { /* 저장 못 해도 됨 */ }
@@ -267,13 +269,31 @@ async function openFolder(f) {
     let r;
     try { r = await api('folder?path=' + enc(f.path)); } catch (e) { return toast(e.message); }
     applyFolderData(f, r);
+    if (r.late) fillLate(f);
   }
+  if (S.cur !== f) return;
+  const pl = poolList(), first = pl.find(i => i.path === f.curPath) || pl[0];
+  // 큰 사진을 먼저 받고 나서(길어도 0.4초) 목록을 그림 → 큰 사진이 작은 사진 수십 장 뒤에서 기다리지 않게
+  if (first) await Promise.race([preload(fileURL(first)), new Promise(r => setTimeout(r, 400))]);
   if (S.cur !== f) return;
   renderAll();
   $('#poolWrap').scrollTop = 0;
   requestAnimationFrame(ensureListRow);
-  const pl = poolList();
-  setCurrent(pl.find(i => i.path === f.curPath)?.path || pl[0]?.path || null);
+  setCurrent(first?.path || null);
+}
+
+// 백신 검사로 늦게 열리는 사진의 촬영 날짜·크기를 뒤에서 채움
+async function fillLate(f, left = 12) {
+  await new Promise(r => setTimeout(r, 5000));
+  const d = f.data; if (!d || !left) return;
+  let r; try { r = await api('folder?path=' + enc(f.path)); } catch { return; }
+  if (f.data !== d) return;
+  for (const x of r.items) { const it = d.items.get(x.path); if (it && !it.w && x.w) { it.date = x.date; it.w = x.w; it.h = x.h; } }
+  if (S.cur === f) {
+    $('#poolGrid').querySelectorAll('.card').forEach(el => { const it = d.items.get(el.dataset.path); if (it) el.querySelector('.dt').textContent = fmtDate(it.date) || '\u00a0'; });
+    updateStage();
+  }
+  if (r.late) fillLate(f, left - 1);
 }
 
 function applyFolderData(f, r) {
@@ -394,9 +414,12 @@ function setCurrent(path) {
   const it = path && f.data.items.get(path);
   $('#sEmpty').hidden = !!it; $('#sImg').hidden = !it;
   if (it) {
-    $('#sImg').src = fileURL(it);
+    const img = $('#sImg'), url = fileURL(it);
     const pl = poolList(), i = pl.findIndex(x => x.path === path);
-    for (const n of [pl[i + 1], pl[i - 1]]) if (n) { const im = new Image(); im.src = fileURL(n); }
+    // 앞뒤 사진은 큰 사진이 다 뜬 다음에 미리 받음 (먼저 받으면 지금 볼 사진이 늦어짐)
+    const near = () => { if (f.curPath !== path) return; for (const n of [pl[i + 1], pl[i - 1]]) if (n) { const im = new Image(); im.fetchPriority = 'low'; im.src = fileURL(n); } };
+    img.fetchPriority = 'high'; img.onload = near;
+    if (img.getAttribute('src') !== url) img.src = url; else if (img.complete) near();
   }
   updateStage();
 }
@@ -820,12 +843,12 @@ $('#btnDoExport').onclick = async () => {
       $('#exMsg').textContent = `${i + 1} / ${d.sel.length} 만드는 중… ${it.name}`;
       const blob0 = await (await fetch(fileURL(it))).blob();
       const bmp = await createImageBitmap(blob0, { imageOrientation: 'from-image' });
-      const c = document.createElement('canvas'); c.width = W; c.height = H;
+      const c = new OffscreenCanvas(W, H);
       const x = c.getContext('2d'); x.fillStyle = bg; x.fillRect(0, 0, W, H);
       x.imageSmoothingEnabled = true; x.imageSmoothingQuality = 'high';
       const q = placeImg(st, bmp.width, bmp.height, W, H);
       x.drawImage(bmp, q.dx, q.dy, q.dw, q.dh); bmp.close();
-      const blob = await new Promise(r => c.toBlob(r, 'image/jpeg', 0.92));
+      const blob = await toJpeg(c.transferToImageBitmap(), 0.92);
       const post = Math.floor(i / IG_MAX), k = multi ? i % IG_MAX : i;
       const sub = multi ? dir + sep + `게시물 ${post + 1}` : dir;
       const base = it.name.replace(/^\d{1,4}_/, '').replace(/\.[^.]+$/, '');
@@ -871,6 +894,8 @@ $('#btnSave').onclick = async () => {
   $('#btnExplorer').hidden = true;
   setRestoreBtn();
   $('#afterSave').hidden = true;
+  $('#copyInfo').textContent = '확인하는 중…'; $('#copyTo').innerHTML = '';
+  $('#copyAutoBox').hidden = $('#btnCopyNow').hidden = $('#btnCopyOpen').hidden = true;
   $('#saveModal').hidden = false;
   await refreshPlan();
 };
@@ -881,7 +906,7 @@ async function refreshPlan(keepMsg) {
   const btn = $('#btnDoSave');
   if (!d.sel.length) {
     $('#saveSummary').innerHTML = '<div></div><div class="err">게시할 사진을 한 장 이상 골라 주세요.</div>';
-    btn.disabled = true; $('#planTable').innerHTML = ''; return;
+    btn.disabled = true; $('#planTable').innerHTML = ''; CP.needSave = true; refreshCopy(); return;
   }
   try {
     const r = await api('save', { body: saveBody(true) });
@@ -900,16 +925,73 @@ async function refreshPlan(keepMsg) {
       tr.children[0].textContent = rel(p.from); tr.children[2].textContent = rel(p.to); t.appendChild(tr);
     }
     btn.disabled = !(r.plan?.length || r.edited);
+    CP.needSave = !!(r.renamed || r.edited);   // 고르지 않은 사진만 정리하면 되는 경우에는 바로 복사할 수 있음
     if (!keepMsg) $('#saveMsg').innerHTML = btn.disabled ? '<span class="note">바뀌는 것이 없어요. 이미 정리된 상태예요.</span>' : '';
   } catch (e) {
-    $('#saveSummary').innerHTML = `<div></div><div class="err">${e.message}</div>`; btn.disabled = true;
+    $('#saveSummary').innerHTML = `<div></div><div class="err">${e.message}</div>`; btn.disabled = true; CP.needSave = true;
   }
+  refreshCopy();
 }
+
+/* ---------- 선택된 사진만 따로 모으기: 정한 폴더 안에 같은 이름의 폴더를 만들고 고른 사진만 복사 ---------- */
+const CP = { r: null, needSave: true, busy: false };
+async function refreshCopy(done) {
+  const f = S.cur; let r;
+  try { r = await api('copyout', { body: { folder: f.path, dryRun: true } }); } catch (e) { r = { reason: e.message }; }
+  if (S.cur !== f) return;
+  CP.r = r;
+  $('#copyAuto').checked = !!r.auto;
+  $('#copyAutoBox').hidden = !r.to;
+  $('#btnCopyPick').textContent = r.to ? '📁 넣을 폴더 바꾸기' : '📁 넣을 폴더 고르기';
+  $('#btnCopyNow').hidden = !r.to; $('#btnCopyOpen').hidden = !r.exists;
+  $('#copyTo').innerHTML = r.to ? `${esc(r.to.replace(/[\\/]+$/, ''))}\\<b>${esc(r.name)}</b>` : '';
+  const changed = (r.added || 0) + (r.renamed || 0) + (r.old?.length || 0);
+  $('#btnCopyNow').disabled = CP.busy || CP.needSave || !!r.reason || !changed;
+  if (done) { $('#copyInfo').innerHTML = done; return; }
+  const oth = r.others?.length ? ` 직접 넣은 다른 사진 ${r.others.length}장(${esc(r.others.slice(0, 3).join(', '))}${r.others.length > 3 ? ' …' : ''})은 건드리지 않아요.` : '';
+  $('#copyInfo').innerHTML = !r.to ? `폴더를 한 번 정해 두면, 그 안에 <b>${esc(r.name || f.name)}</b> 폴더를 만들고 선택된 사진만 복사해요.`
+    : CP.needSave ? (r.auto ? '저장하면 선택된 사진만 이 폴더에 복사돼요.' : '먼저 저장한 뒤에 복사할 수 있어요.')
+      : r.reason ? `<span class="err">${esc(r.reason)}</span>`
+        : !changed ? `선택된 사진 ${r.total}장이 이미 똑같이 들어 있어요.${oth}`
+          : `${r.exists ? '이미 있는 폴더예요. ' : '폴더를 새로 만들어요. '}${copyCounts(r)}${oth}`;
+}
+const copyCounts = r => [r.added && `복사할 사진 ${r.added}장`, r.renamed && `번호만 바꿀 사진 ${r.renamed}장`, r.same && `그대로인 사진 ${r.same}장`, r.old?.length && `치울 사진 ${r.old.length}장`].filter(Boolean).join(' · ') + '.';
+async function runCopy() {
+  const f = S.cur; CP.busy = true; $('#btnCopyNow').disabled = true;
+  let done;
+  try {
+    const p = await api('copyout', { body: { folder: f.path, dryRun: true } });
+    if (p.reason) throw new Error(p.reason);
+    if (p.old?.length && !await confirmDlg('선택된 사진만 남길까요?', `'${esc(p.name)}' 폴더에 치울 사진이 ${p.old.length}장 있어요. 다시 보정했거나 고르지 않은 사진이에요.<br><span class="note">${esc(p.old.slice(0, 8).join(', '))}${p.old.length > 8 ? ' …' : ''}<br>치우는 사진은 휴지통으로 가고, 작업 폴더의 사진은 그대로예요.</span>`)) done = '복사하지 않았어요. 폴더는 그대로예요.';
+    else {
+      $('#copyInfo').textContent = '복사하는 중…';
+      const r = await api('copyout', { body: { folder: f.path } });
+      done = `<span class="ok">✅ 선택된 사진 ${r.total}장을 모아 두었어요.</span> 새로 복사 ${r.added}장${r.renamed ? ` · 번호 바꿈 ${r.renamed}장` : ''}${r.old.length ? ` · 치운 사진 ${r.old.length}장은 ${esc(r.aside)}` : ''}${r.others.length ? ` · 직접 넣은 사진 ${r.others.length}장은 그대로` : ''}`;
+    }
+  } catch (e) { done = `<span class="err">따로 모으지 못했어요: ${esc(e.message)}</span>`; }
+  CP.busy = false;
+  if (S.cur === f) await refreshCopy(done);
+}
+async function setCopyTarget(to, auto) {
+  await api('copyout/target', { body: { folder: S.cur.path, to, auto } });
+}
+$('#btnCopyNow').onclick = runCopy;
+$('#btnCopyPick').onclick = async () => {
+  const b = $('#btnCopyPick'); b.disabled = true;
+  try {
+    const { path } = await api('pickfolder', { body: { initial: CP.r?.to || S.cur.path, title: `선택된 사진을 모을 폴더를 고르세요. 그 안에 '${S.cur.name}' 폴더가 만들어져요.`, new: true } });
+    if (path) { await setCopyTarget(path, CP.r?.to ? CP.r.auto : true); await refreshCopy(); }
+  } catch (e) { $('#copyInfo').innerHTML = `<span class="err">${esc(e.message)}</span>`; }
+  b.disabled = false;
+};
+$('#copyAuto').onchange = async e => { try { await setCopyTarget(CP.r.to, e.target.checked); } catch (err) { toast(err.message, 4000); } refreshCopy(); };
+$('#btnCopyOpen').onclick = () => api('openexplorer', { body: { path: CP.r.dest } }).catch(e => toast(e.message));
 $('#btnDoSave').onclick = async () => {
   const f = S.cur, btn = $('#btnDoSave');
   btn.disabled = true; $('#saveProgress').hidden = false; $('#saveProgress div').style.width = '40%';
+  const slow = setTimeout(() => { $('#saveMsg').innerHTML = '<span class="note">다른 프로그램(백신 등)이 사진을 검사하고 있어서, 끝나기를 기다리고 있어요. 1분쯤 걸릴 수 있으니 창을 닫지 말아 주세요.</span>'; }, 4000);
   try {
-    const r = await api('save', { body: saveBody(false) });
+    const r = await api('save', { body: saveBody(false) }).finally(() => clearTimeout(slow));
     $('#saveProgress div').style.width = '100%';
     const st = S.init.settings;
     st.selectedDir = basename(r.selectedDir) || st.selectedDir;
@@ -922,6 +1004,8 @@ $('#btnDoSave').onclick = async () => {
     $('#btnExplorer').hidden = false;
     await reloadFolder(f);
     setRestoreBtn();
+    CP.needSave = false;
+    if (CP.r?.to && CP.r.auto && !r.editErrors?.length) await runCopy(); else await refreshCopy();
     const nx = nextFolder(f);
     $('#btnNextFolder').hidden = !nx;
     if (nx) $('#btnNextFolder').textContent = `다음 폴더 정리하기: ${nx.name} →`;

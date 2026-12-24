@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"cmp"
 	"encoding/json"
 	"image"
 	"image/color"
@@ -14,7 +15,8 @@ import (
 	"time"
 )
 
-const sample = "/home/claude/samples/s7.JPG" // 실제 아이폰 사진 (EXIF·GPS·방향 6)
+// 실제 아이폰 사진 (EXIF·GPS·방향 6). 다른 PC에서는 환경 변수 GPT_TEST_SAMPLE로 사진 경로를 알려 줌 (없으면 관련 시험은 건너뜀)
+var sample = cmp.Or(os.Getenv("GPT_TEST_SAMPLE"), "/home/claude/samples/s7.JPG")
 
 func newTestServer(t *testing.T) (*Server, string) {
 	t.Helper()
@@ -50,6 +52,7 @@ func listRel(t *testing.T, dir string) []string {
 	filepath.Walk(dir, func(p string, fi os.FileInfo, err error) error {
 		if err == nil && !fi.IsDir() {
 			r, _ := filepath.Rel(dir, p)
+			r = filepath.ToSlash(r)
 			out = append(out, r)
 		}
 		return nil

@@ -1,3 +1,4 @@
+import { toJpeg } from './jpeg.js';
 import { refineMask, alphaLUT, composeInto, mosaicBlocks, stampBrush, removeDust, changedSpots, setSpot, releaseCaches } from './imgproc.js';
 import { stainCore, dilate, boxCut } from './stain.js';
 import { spotFeatures, dustCandidates, harvest, diffMask, train, predict, upsampleProb, P_DROP, P_KEEP, LEARN_MIN } from './learn.js';
@@ -39,7 +40,12 @@ export function openEditor(opts) {
   return new Promise(resolve => { done = resolve; start(opts, opts.url, false).catch(err => { opts.toast('사진을 열지 못했어요: ' + err.message, 4000); close(null); }); });
 }
 
+// 사진 불러오기: 다른 사진으로 넘어가면 앞의 것은 그만 받음
+let loading = null;
+function stopLoading() { loading?.stop.abort(); clearTimeout(loading?.slow); loading = null; $('#editor').classList.remove('loading'); }
+
 function close(result) {
+  stopLoading();
   $('#editor').hidden = true;
   if (E?.review) { E.review.beforeCv.width = 1; E.review = null; }
   $('#editor').classList.remove('reviewing'); $('#dustReview').hidden = true;
@@ -64,8 +70,18 @@ async function start(opts, url, fromOrig) {
   $('#edFromOrig').hidden = !(opts.hasEdit && !fromOrig);
   $('#edState').textContent = opts.hasEdit && !fromOrig ? '이전에 보정한 상태에서 이어서 해요' : '';
   busy('사진 불러오는 중…');
-  const blob = await (await fetch(url)).blob();
-  const bmp = await createImageBitmap(blob, { imageOrientation: 'from-image' });
+  stopLoading();
+  const me = loading = { stop: new AbortController(), slow: 0 };
+  $('#editor').classList.add('loading');
+  me.slow = setTimeout(() => busy('사진 불러오는 중… 백신이 이 사진을 검사하고 있으면 30초쯤 걸릴 수 있어요.' + (nv && nv.n > 1 ? ' 기다리지 않고 다른 사진으로 넘어가도 돼요.' : '')), 1500);
+  let bmp;
+  try {
+    const r = await fetch(url, { signal: me.stop.signal });
+    if (!r.ok) throw new Error((await r.json().catch(() => ({}))).error || '오류 ' + r.status);
+    bmp = await createImageBitmap(await r.blob(), { imageOrientation: 'from-image' });
+  } catch (e) { if (loading !== me) return; throw e; }
+  if (loading !== me) return bmp.close();   // 그 사이에 다른 사진으로 넘어감
+  stopLoading();
   const W = bmp.width, H = bmp.height;
   const base = document.createElement('canvas'); base.width = W; base.height = H;
   const bctx = base.getContext('2d', { willReadFrequently: true });
@@ -1425,6 +1441,7 @@ $('#edCompare').addEventListener('pointerdown', cmpOn);
 $('#edCompare').addEventListener('pointerup', cmpOff);
 $('#edCompare').addEventListener('pointerleave', cmpOff);
 $('#edCancel').onclick = async () => {
+  if (loading && !E) return close(null);
   if (!E) return;
   if ((E.undo.length || E.review) && !(await ui.confirmDlg('보정 취소', '이번에 보정한 내용을 버릴까요?', [['계속 보정', false], ['버리기', true, 'primary']]))) return;
   close(null);
@@ -1432,7 +1449,7 @@ $('#edCancel').onclick = async () => {
 $('#edFromOrig').onclick = async () => {
   if (!E) return;
   if (!(await ui.confirmDlg('원본에서 다시', '이전에 보정한 내용을 버리고 원본 사진에서 다시 시작할까요?<br><span class="note">적용을 눌러야 실제로 바뀌어요.</span>'))) return;
-  start(ui, ui.origUrl, true).catch(e => ui.toast(e.message));
+  start(ui, ui.origUrl, true).catch(e => { stopLoading(); unbusy(); ui.toast(e.message); });
 };
 $('#edApply').onclick = async () => {
   if (!E || !E.dirty) return;
@@ -1441,9 +1458,10 @@ $('#edApply').onclick = async () => {
 };
 // 이전/다음 사진으로: 보정한 게 있으면 적용하고 넘어감
 async function edNavigate(d) {
-  if (!E || isBusy() || !ui.nav) return;
+  if (!ui.nav || (loading ? !!E : !E || isBusy())) return;
   const j = ui.nav.i + d;
   if (j < 0 || j >= ui.nav.n) return ui.toast(d < 0 ? '첫 사진이에요' : '마지막 사진이에요', 1400);
+  if (loading) return close({ nav: d });   // 아직 불러오는 중: 기다리지 않고 넘어감
   if (E.review) return ui.toast('먼저 먼지 검토에서 반영하기나 되돌리기를 눌러 주세요', 2500);
   if (E.tool === 'crop' && E.geom && geomChanged()) return ui.toast('자르기를 적용(Enter)하거나 초기화한 뒤 넘어가 주세요', 2500);
   if (!E.dirty) return close({ nav: d });
@@ -1459,26 +1477,35 @@ function toggleSplit() {
 $('#edSplit').onclick = toggleSplit;
 $('#edPrev').onclick = () => edNavigate(-1);
 $('#edNext').onclick = () => edNavigate(1);
+// 투명한 곳이 하나도 없는지
+function opaque(buf) {
+  const a = new Uint32Array(buf.buffer, buf.byteOffset, buf.length >> 2);
+  for (let i = 0; i < a.length; i++) if (a[i] < 0xff000000) return false;
+  return true;
+}
 async function makeResult() {
   if (E.fromOrig && !E.undo.length) return { discard: true };
   busy('보정본 만드는 중…');
   await new Promise(r => setTimeout(r, 30));
   try {
-    const c = document.createElement('canvas'); c.width = E.W; c.height = E.H;
-    const cx = c.getContext('2d');
-    const BAND = 256;
-    for (let y = 0; y < E.H; y += BAND) {
-      const ye = Math.min(E.H, y + BAND), id = cx.createImageData(E.W, ye - y);
-      composeInto(id.data, E.W, E.buf, E.mask, E.W, 0, y, E.W, ye, E.lut, E.bg === 'mosaic' ? mosOf() : null, false);
-      cx.putImageData(id, 0, y);
+    // 모자이크가 없으면 합성할 것이 없으니 그대로 넘김
+    let px = E.buf;
+    if ((E.mask && E.bg === 'mosaic') || !opaque(E.buf)) {
+      px = new Uint8ClampedArray(E.buf.length);
+      composeInto(px, E.W, E.buf, E.mask, E.W, 0, 0, E.W, E.H, E.lut, E.bg === 'mosaic' ? mosOf() : null, false);
     }
-    const blob = await new Promise(r => c.toBlob(r, 'image/jpeg', 0.95));
+    const blob = await toJpeg(new ImageData(px, E.W, E.H), 0.95);
     unbusy();
     return { blob };
   } catch (e) { unbusy(); ui.toast('보정본을 만들지 못했어요: ' + e.message, 5000); return null; }
 }
 
 document.addEventListener('keydown', e => {
+  if (loading && !E && !$('#editor').hidden && $('#dialog').hidden) {
+    if (e.key === 'PageUp' || e.key === 'PageDown') { e.preventDefault(); edNavigate(e.key === 'PageUp' ? -1 : 1); }
+    else if (e.key === 'Escape') { e.preventDefault(); close(null); }
+    return;
+  }
   if (!E || $('#editor').hidden || !$('#dialog').hidden || isBusy()) return;
   if (e.key === 'F1') { e.preventDefault(); $('#helpModal').hidden = !$('#helpModal').hidden; return; }
   if (!$('#helpModal').hidden) { if (e.key === 'Escape') $('#helpModal').hidden = true; return; }

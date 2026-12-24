@@ -39,8 +39,12 @@ func getFileTimes(p string) (fileTimes, error) {
 	return fileTimes{A: fi.ModTime(), M: fi.ModTime()}, nil
 }
 
+func copyPhoto(from, to string) error { return copyFile(from, to) }
+
+func recycleFiles(files []string) error { return errors.New("휴지통을 쓸 수 없어요") }
+
 func setFileTimes(p string, t fileTimes) error { return os.Chtimes(p, t.A, t.M) }
 
-func pickFolder(initial string) (string, error) {
+func pickFolder(initial, title string, newDir bool) (string, error) {
 	return "", errors.New("이 환경에서는 폴더 선택 창을 쓸 수 없어요")
 }

@@ -71,10 +71,12 @@ func (s *Server) apiLearn(w http.ResponseWriter, r *http.Request) {
 			st.Model = req.Model
 		}
 		st.Past = append(st.Past, req.Past...)
-		if err := writeJSONFile(s.learnPath(), st); err != nil {
+		if err := writeJSONCompact(s.learnPath(), st); err != nil {
 			writeErr(w, 500, "학습 기록을 저장하지 못했어요: "+err.Error())
 			return
 		}
+		writeJSON(w, map[string]any{"ok": true, "n": len(st.Samples)})
+		return
 	}
 	if st.Samples == nil {
 		st.Samples = []learnSample{}
